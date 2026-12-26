@@ -1,0 +1,613 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use eframe::egui::{self, CornerRadius, Vec2};
+
+use crate::backup;
+use crate::models::{BackupInfo, BackupMode, CreateBackupReq, RestoreBackupReq, RestoreMode};
+
+use super::theme::{
+    self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIGO, ACCENT_ROSE, BG_AMBER_SOFT,
+    BG_CYAN_SOFT, BG_EMERALD_SOFT, BG_INDIGO_SOFT, BG_ROSE_SOFT, BG_SLATE_SOFT, TEXT_PRIMARY,
+    TEXT_SECONDARY,
+};
+use super::{CamoufoxApp, GuiEvent};
+
+#[derive(Debug, Clone)]
+pub struct RestoreModalState {
+    pub filename: String,
+    pub encrypted: bool,
+    pub mode: RestoreMode,
+    pub password: String,
+    pub confirmed: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct BackupViewState {
+    pub mode: BackupMode,
+    pub selected_profile_ids: HashSet<String>,
+    pub exclude_cache: bool,
+    pub cross_os_cookies: bool,
+    pub password: String,
+    pub notes: String,
+    pub restore_modal: Option<RestoreModalState>,
+    pub delete_confirm_filename: Option<String>,
+}
+
+impl Default for BackupViewState {
+    fn default() -> Self {
+        Self {
+            mode: BackupMode::Full,
+            selected_profile_ids: HashSet::new(),
+            exclude_cache: true,
+            cross_os_cookies: true,
+            password: String::new(),
+            notes: String::new(),
+            restore_modal: None,
+            delete_confirm_filename: None,
+        }
+    }
+}
+
+impl CamoufoxApp {
+    pub fn render_backup_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let wide = ui.available_width() >= 960.0;
+        egui::ScrollArea::vertical()
+            .id_salt("backup_view_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if wide {
+                    ui.columns(2, |cols| {
+                        self.render_create_backup_card(ctx, &mut cols[0]);
+                        self.render_existing_backups_card(ctx, &mut cols[1]);
+                    });
+                } else {
+                    self.render_create_backup_card(ctx, ui);
+                    ui.add_space(12.0);
+                    self.render_existing_backups_card(ctx, ui);
+                }
+            });
+
+        self.render_restore_modal(ctx);
+        self.render_delete_backup_confirm_modal(ctx);
+    }
+
+    fn render_create_backup_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let profiles_snapshot = self.profiles.clone();
+
+        theme::card(ui, |ui| {
+            ui.label(theme::bold_text(
+                "Tạo bản sao lưu (Create Backup)",
+                15.0,
+                TEXT_PRIMARY,
+            ));
+            ui.label(theme::muted_text(
+                "SQLite VACUUM INTO an toàn, lọc Cache nhẹ 70–90%, mã hóa AES-256-GCM + Argon2id.",
+                12.0,
+            ));
+
+            ui.add_space(10.0);
+
+            // Backup Mode
+            ui.label(theme::bold_text("Chế độ sao lưu", 12.5, TEXT_PRIMARY));
+            ui.horizontal(|ui| {
+                if theme::segmented_button(
+                    ui,
+                    "Full Backup (Toàn bộ)",
+                    self.backup_ui.mode == BackupMode::Full,
+                )
+                .clicked()
+                {
+                    self.backup_ui.mode = BackupMode::Full;
+                }
+                if theme::segmented_button(
+                    ui,
+                    "Profiles đã chọn",
+                    self.backup_ui.mode == BackupMode::Selected,
+                )
+                .clicked()
+                {
+                    self.backup_ui.mode = BackupMode::Selected;
+                }
+            });
+
+            if self.backup_ui.mode == BackupMode::Selected {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold_text(
+                        format!(
+                            "Chọn Profile cần sao lưu ({}/{})",
+                            self.backup_ui.selected_profile_ids.len(),
+                            profiles_snapshot.len()
+                        ),
+                        12.0,
+                        TEXT_SECONDARY,
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::ghost_button(ui, "Bỏ chọn").clicked() {
+                            self.backup_ui.selected_profile_ids.clear();
+                        }
+                        if theme::ghost_button(ui, "Chọn tất cả").clicked() {
+                            for p in &profiles_snapshot {
+                                self.backup_ui
+                                    .selected_profile_ids
+                                    .insert(p.profile.id.clone());
+                            }
+                        }
+                    });
+                });
+                theme::subpanel_frame().show(ui, |ui| {
+                    if profiles_snapshot.is_empty() {
+                        ui.label(theme::muted_text("Chưa có profile nào.", 12.0));
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("backup_profile_picker_scroll")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                for p in &profiles_snapshot {
+                                    let id = p.profile.id.clone();
+                                    let mut checked =
+                                        self.backup_ui.selected_profile_ids.contains(&id);
+                                    if ui
+                                        .checkbox(
+                                            &mut checked,
+                                            format!(
+                                                "{} ({} · {})",
+                                                p.profile.name,
+                                                p.profile.engine,
+                                                p.profile.os_target
+                                            ),
+                                        )
+                                        .changed()
+                                    {
+                                        if checked {
+                                            self.backup_ui.selected_profile_ids.insert(id.clone());
+                                        } else {
+                                            self.backup_ui.selected_profile_ids.remove(&id);
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                });
+            }
+
+            ui.add_space(10.0);
+
+            ui.checkbox(
+                &mut self.backup_ui.exclude_cache,
+                "Bỏ qua Cache (nhẹ hơn 70–90% — lọc Cache/, Code Cache/, cache2/)",
+            );
+            ui.checkbox(
+                &mut self.backup_ui.cross_os_cookies,
+                "Xuất Cross-OS Cookies (Linux <-> Windows — đính kèm cookies/<profile_id>.json)",
+            );
+
+            ui.add_space(10.0);
+
+            ui.label(theme::bold_text(
+                "Mật khẩu mã hóa AES-256 (Tùy chọn — tạo file .cfbak)",
+                12.5,
+                TEXT_PRIMARY,
+            ));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.backup_ui.password)
+                    .password(true)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Để trống nếu không mã hóa (.zip thường)..."),
+            );
+
+            ui.add_space(8.0);
+            ui.label(theme::bold_text("Ghi chú (Tùy chọn)", 12.5, TEXT_PRIMARY));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.backup_ui.notes)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("VD: Trước khi nâng cấp core..."),
+            );
+
+            ui.add_space(12.0);
+            let creating = self.creating_backup;
+            ui.add_enabled_ui(!creating, |ui| {
+                let lbl = if creating {
+                    "Đang đóng gói Backup..."
+                } else {
+                    "Tạo Backup"
+                };
+                if ui
+                    .add_sized(
+                        Vec2::new(ui.available_width(), 34.0),
+                        egui::Button::new(theme::bold_text(lbl, 13.0, egui::Color32::WHITE))
+                            .fill(ACCENT_INDIGO)
+                            .corner_radius(CornerRadius::same(7)),
+                    )
+                    .clicked()
+                {
+                    let selected_ids: Vec<String> = self
+                        .backup_ui
+                        .selected_profile_ids
+                        .iter()
+                        .filter(|id| profiles_snapshot.iter().any(|p| &p.profile.id == *id))
+                        .cloned()
+                        .collect();
+
+                    if self.backup_ui.mode == BackupMode::Selected && selected_ids.is_empty() {
+                        self.push_toast(
+                            theme::ToastKind::Warning,
+                            "Vui lòng chọn ít nhất 1 profile khi sao lưu ở chế độ Profiles đã chọn.",
+                        );
+                    } else {
+                        let pw = self.backup_ui.password.trim().to_string();
+                        let notes = self.backup_ui.notes.trim().to_string();
+                        let req = CreateBackupReq {
+                            mode: self.backup_ui.mode,
+                            profile_ids: if self.backup_ui.mode == BackupMode::Selected {
+                                selected_ids
+                            } else {
+                                Vec::new()
+                            },
+                            exclude_cache: self.backup_ui.exclude_cache,
+                            cross_os_cookies: self.backup_ui.cross_os_cookies,
+                            password: (!pw.is_empty()).then_some(pw),
+                            notes: (!notes.is_empty()).then_some(notes),
+                        };
+                        self.spawn_create_backup(ctx, req);
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_existing_backups_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let backups_snapshot: Vec<BackupInfo> = self.backups.clone();
+
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::bold_text(
+                    format!("Bản sao lưu hiện có ({})", backups_snapshot.len()),
+                    15.0,
+                    TEXT_PRIMARY,
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::secondary_button(ui, "Làm mới").clicked() {
+                        self.spawn_refresh_backups(ctx);
+                    }
+                });
+            });
+            ui.label(theme::muted_text(
+                "Lưu tại data/backups/ — chọn bản sao lưu để Khôi phục hoặc Xóa.",
+                12.0,
+            ));
+
+            ui.add_space(10.0);
+
+            if backups_snapshot.is_empty() {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(theme::muted_text(
+                        "Chưa có bản sao lưu nào trong data/backups/.",
+                        13.0,
+                    ));
+                });
+                ui.add_space(24.0);
+                return;
+            }
+
+            egui::ScrollArea::vertical()
+                .id_salt("backups_list_scroll")
+                .max_height(480.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for item in &backups_snapshot {
+                        theme::subpanel_frame().show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(theme::mono_text(&item.filename, 12.5, TEXT_PRIMARY));
+                                    ui.add_space(3.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                        let mode_lbl = match item.mode {
+                                            BackupMode::Full => "Full",
+                                            BackupMode::Selected => "Selected",
+                                        };
+                                        theme::pill_badge(
+                                            ui,
+                                            mode_lbl,
+                                            TEXT_PRIMARY,
+                                            BG_SLATE_SOFT,
+                                        );
+                                        if item.encrypted {
+                                            theme::pill_badge(
+                                                ui,
+                                                "Encrypted .cfbak",
+                                                ACCENT_INDIGO,
+                                                BG_INDIGO_SOFT,
+                                            );
+                                        }
+                                        if item.cross_os_cookies {
+                                            theme::pill_badge(
+                                                ui,
+                                                "Cross-OS",
+                                                ACCENT_CYAN,
+                                                BG_CYAN_SOFT,
+                                            );
+                                        }
+                                        if item.exclude_cache {
+                                            theme::pill_badge(
+                                                ui,
+                                                "No Cache",
+                                                ACCENT_EMERALD,
+                                                BG_EMERALD_SOFT,
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(3.0);
+                                    let meta = format!(
+                                        "{} · {} profiles · {}",
+                                        theme::format_bytes(item.size_bytes),
+                                        item.profile_count,
+                                        theme::format_short_datetime(&item.created_at)
+                                    );
+                                    ui.label(theme::muted_text(meta, 11.5));
+                                    if !item.notes.is_empty() {
+                                        ui.label(theme::muted_text(&item.notes, 11.5));
+                                    }
+                                });
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if theme::compact_button(
+                                            ui,
+                                            "Xóa",
+                                            BG_ROSE_SOFT,
+                                            ACCENT_ROSE,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.backup_ui.delete_confirm_filename =
+                                                Some(item.filename.clone());
+                                        }
+                                        if theme::compact_button(
+                                            ui,
+                                            "Khôi phục",
+                                            BG_CYAN_SOFT,
+                                            ACCENT_CYAN,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.backup_ui.restore_modal =
+                                                Some(RestoreModalState {
+                                                    filename: item.filename.clone(),
+                                                    encrypted: item.encrypted,
+                                                    mode: RestoreMode::Merge,
+                                                    password: String::new(),
+                                                    confirmed: false,
+                                                    error: None,
+                                                });
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    }
+                });
+        });
+    }
+
+    fn render_restore_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.backup_ui.restore_modal.take() else {
+            return;
+        };
+
+        let mut keep_open = true;
+        let mut close_clicked = false;
+        let mut submit_req: Option<RestoreBackupReq> = None;
+        let restoring = self.restoring_backup;
+
+        let max_modal_h = (ctx.screen_rect().height() - 120.0).max(260.0);
+
+        egui::Window::new("Khôi phục bản sao lưu (Restore)")
+            .id(egui::Id::new("backup_restore_modal"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("backup_restore_modal_scroll")
+                    .max_height(max_modal_h)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted_text("Tệp sao lưu:", 12.0));
+                    ui.label(theme::mono_text(&modal.filename, 12.5, ACCENT_CYAN));
+                });
+
+                ui.label(theme::bold_text("Chế độ khôi phục", 12.5, TEXT_PRIMARY));
+                ui.vertical(|ui| {
+                    ui.radio_value(
+                        &mut modal.mode,
+                        RestoreMode::Merge,
+                        "Merge — Gộp giữ profile cũ, chỉ thêm/cập nhật từ bản backup",
+                    );
+                    ui.radio_value(
+                        &mut modal.mode,
+                        RestoreMode::Full,
+                        "Full — Khôi phục toàn bộ DB & profiles (ghi đè dữ liệu hiện tại)",
+                    );
+                });
+
+                if modal.encrypted {
+                    ui.vertical(|ui| {
+                        ui.label(theme::bold_text(
+                            "Mật khẩu giải mã AES-256 (.cfbak) *",
+                            12.5,
+                            TEXT_PRIMARY,
+                        ));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut modal.password)
+                                .password(true)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Nhập mật khẩu đã dùng khi tạo backup..."),
+                        );
+                    });
+                }
+
+                theme::alert_banner(
+                    ui,
+                    "Lưu ý: Hãy đảm bảo mọi cửa sổ trình duyệt đang chạy đã được đóng trước khi khôi phục.",
+                    ACCENT_AMBER,
+                    BG_AMBER_SOFT,
+                    ACCENT_AMBER,
+                );
+
+                ui.checkbox(&mut modal.confirmed, "Tôi hiểu và xác nhận khôi phục");
+
+                if let Some(err) = &modal.error {
+                    theme::alert_banner(ui, err, ACCENT_ROSE, BG_ROSE_SOFT, ACCENT_ROSE);
+                }
+
+                theme::section_divider(ui);
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_submit = modal.confirmed && !restoring;
+                        ui.add_enabled_ui(can_submit, |ui| {
+                            let lbl = if restoring {
+                                "Đang khôi phục..."
+                            } else {
+                                "Xác nhận Restore"
+                            };
+                            if theme::danger_button(ui, lbl).clicked() {
+                                if modal.encrypted && modal.password.trim().is_empty() {
+                                    modal.error = Some(
+                                        "Bản backup được mã hóa — vui lòng nhập mật khẩu."
+                                            .to_string(),
+                                    );
+                                } else {
+                                    modal.error = None;
+                                    let pw = modal.password.trim().to_string();
+                                    submit_req = Some(RestoreBackupReq {
+                                        filename: modal.filename.clone(),
+                                        mode: modal.mode,
+                                        password: (!pw.is_empty()).then_some(pw),
+                                        confirm: true,
+                                    });
+                                }
+                            }
+                        });
+                        if theme::ghost_button(ui, "Hủy").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+                    });
+            });
+
+        if close_clicked {
+            keep_open = false;
+        }
+
+        if let Some(req) = submit_req {
+            self.spawn_restore_backup(ctx, req);
+        }
+        if keep_open {
+            self.backup_ui.restore_modal = Some(modal);
+        }
+    }
+
+    fn render_delete_backup_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(filename) = self.backup_ui.delete_confirm_filename.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut close_clicked = false;
+        let mut confirmed = false;
+
+        egui::Window::new("Xác nhận xóa bản sao lưu")
+            .id(egui::Id::new("backup_delete_confirm_modal"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                theme::alert_banner(
+                    ui,
+                    &format!("Bạn có chắc muốn xóa vĩnh viễn tệp sao lưu \"{filename}\"?"),
+                    ACCENT_ROSE,
+                    BG_ROSE_SOFT,
+                    ACCENT_ROSE,
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::danger_button(ui, "Xóa tệp").clicked() {
+                            confirmed = true;
+                            close_clicked = true;
+                        }
+                        if theme::ghost_button(ui, "Hủy").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if close_clicked {
+            keep_open = false;
+        }
+
+        if confirmed {
+            self.spawn_delete_backup(ctx, filename);
+        } else if keep_open {
+            self.backup_ui.delete_confirm_filename = Some(filename);
+        }
+    }
+
+    fn spawn_create_backup(&mut self, ctx: &egui::Context, req: CreateBackupReq) {
+        self.creating_backup = true;
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = backup::create_backup(&state, &req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(GuiEvent::BackupCreated(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn spawn_restore_backup(&mut self, ctx: &egui::Context, req: RestoreBackupReq) {
+        self.restoring_backup = true;
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = backup::restore_backup(&state, &req)
+                .await
+                .map(|_| format!("Đã khôi phục thành công từ {}", req.filename))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(GuiEvent::BackupRestored(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn spawn_delete_backup(&self, ctx: &egui::Context, filename: String) {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = backup::delete_backup(&state, &filename)
+                .await
+                .map(|_| format!("Đã xóa bản sao lưu {filename}"))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(GuiEvent::BackupDeleted(res));
+            ctx_clone.request_repaint();
+        });
+    }
+}

@@ -1,0 +1,1181 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="auth-token" content="__AUTH_TOKEN__">
+  <title>Camoufox Manager — Dual-Engine Antidetect</title>
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+    <!-- Sidebar Navigation -->
+    <aside id="sidebar" class="sidebar" aria-label="Điều hướng chính">
+      <div class="brand">
+        <img src="/icon.png" alt="Camoufox Manager" class="brand-icon-img">
+        <div class="brand-text">
+          <span class="brand-name">Camoufox Manager</span>
+          <span class="brand-sub">Dual-Engine · Rust Native</span>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button type="button" class="nav-item active" data-view="profiles">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5" stroke="currentColor" stroke-width="1.6"/><path d="M2.5 7.5H17.5" stroke="currentColor" stroke-width="1.5"/><circle cx="5.5" cy="5.5" r="0.8" fill="currentColor"/><circle cx="8" cy="5.5" r="0.8" fill="currentColor"/></svg>
+          </span>
+          <span class="nav-label">Profiles</span>
+          <span id="nav-badge-profiles" class="nav-badge">0/0</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="proxies">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.6"/><ellipse cx="10" cy="10" rx="3.3" ry="7.2" stroke="currentColor" stroke-width="1.4"/><path d="M3 10H17M4.5 6.3H15.5M4.5 13.7H15.5" stroke="currentColor" stroke-width="1.3"/></svg>
+          </span>
+          <span class="nav-label">Proxies</span>
+          <span id="nav-badge-proxies" class="nav-badge">0</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="sync">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none"><rect x="2.5" y="2.5" width="6.5" height="6.5" rx="1.4" stroke="currentColor" stroke-width="1.6"/><rect x="11" y="2.5" width="6.5" height="6.5" rx="1.4" stroke="currentColor" stroke-width="1.6"/><rect x="2.5" y="11" width="6.5" height="6.5" rx="1.4" stroke="currentColor" stroke-width="1.6"/><rect x="11" y="11" width="6.5" height="6.5" rx="1.4" stroke="currentColor" stroke-width="1.6"/></svg>
+          </span>
+          <span class="nav-label">Sync &amp; Tiler</span>
+          <span id="nav-badge-sync" class="nav-badge nav-badge-idle">Idle</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="cores">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none"><rect x="5" y="5" width="10" height="10" rx="2" stroke="currentColor" stroke-width="1.6"/><path d="M8 2.5V5M12 2.5V5M8 15V17.5M12 15V17.5M2.5 8H5M2.5 12H5M15 8H17.5M15 12H17.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </span>
+          <span class="nav-label">Browser Cores</span>
+          <span id="nav-badge-cores" class="nav-badge hidden">New</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="backups">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M4 6.5C4 4.84 6.69 3.5 10 3.5C13.31 3.5 16 4.84 16 6.5V13.5C16 15.16 13.31 16.5 10 16.5C6.69 16.5 4 15.16 4 13.5V6.5Z" stroke="currentColor" stroke-width="1.6"/><path d="M4 6.5C4 8.16 6.69 9.5 10 9.5C13.31 9.5 16 8.16 16 6.5M4 10C4 11.66 6.69 13 10 13C13.31 13 16 11.66 16 10" stroke="currentColor" stroke-width="1.4"/></svg>
+          </span>
+          <span class="nav-label">Backup &amp; Restore</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="mcp">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M6.5 7L3.5 10L6.5 13M13.5 7L16.5 10L13.5 13M11.2 4.5L8.8 15.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="nav-label">MCP, API &amp; Diagnostics</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="engine-status-card">
+          <div class="engine-status-row">
+            <span id="server-status-dot" class="status-dot dot-emerald pulse"></span>
+            <span id="server-status-text" class="engine-status-label">Local API Connected</span>
+          </div>
+          <div class="engine-status-meta">
+            <span id="sidebar-os-label" class="mono-xs">127.0.0.1 · Local</span>
+            <span id="sidebar-poll-indicator" class="poll-pill" title="Tự động đồng bộ trạng thái mỗi 3s">Live 3s</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-wrap">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="btn-toggle-sidebar" class="btn-icon mobile-only" aria-label="Mở menu">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M3 5.5H17M3 10H17M3 14.5H17" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          </button>
+          <div>
+            <h1 id="page-title" class="page-title">Quản lý Profiles</h1>
+            <p id="page-subtitle" class="page-subtitle">Dual-Engine Camoucat (Firefox) &amp; fingerprint-chromium · Local Proxy Relay</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="stat-chips" aria-label="Thống kê nhanh">
+            <div class="stat-chip">
+              <span class="status-dot dot-emerald pulse"></span>
+              <span>Đang chạy: <strong id="topbar-running-count">0</strong></span>
+            </div>
+            <div class="stat-chip">
+              <span class="status-dot dot-cyan"></span>
+              <span>Profiles: <strong id="topbar-total-count">0</strong></span>
+            </div>
+            <div class="stat-chip hide-sm">
+              <span class="status-dot dot-indigo"></span>
+              <span>Proxy Live: <strong id="topbar-proxy-live">0</strong></span>
+            </div>
+          </div>
+          <button type="button" id="btn-refresh-current" class="btn btn-ghost btn-sm" title="Làm mới dữ liệu">
+            <svg viewBox="0 0 20 20" fill="none" class="icon-sm"><path d="M15.8 10A5.8 5.8 0 1 1 14.1 5.9M14.1 3.2V6.1H11.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Làm mới</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Global Error Banner (hidden by default) -->
+      <div id="global-error-banner" class="alert-banner alert-danger hidden" role="alert">
+        <span id="global-error-text"></span>
+        <button type="button" id="btn-dismiss-global-error" class="btn-icon-xs" aria-label="Đóng thông báo">✕</button>
+      </div>
+
+      <!-- Content Views -->
+      <main class="content">
+        <!-- ==================== VIEW 1: PROFILES ==================== -->
+        <section id="view-profiles" class="view active" aria-labelledby="page-title">
+          <!-- Profiles Toolbar -->
+          <div class="toolbar">
+            <div class="toolbar-group toolbar-search-group">
+              <div class="input-icon-wrap search-wrap">
+                <svg viewBox="0 0 20 20" fill="none" class="input-icon"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="M13.2 13.2L16.8 16.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                <input type="search" id="profile-search" class="input" placeholder="Tìm tên, ghi chú, thẻ, nhóm, proxy...">
+              </div>
+
+              <div class="segmented" id="engine-filter-group" role="group" aria-label="Lọc theo nhân trình duyệt">
+                <button type="button" class="segmented-btn active" data-engine="all">Tất cả</button>
+                <button type="button" class="segmented-btn" data-engine="camoucat">
+                  <span class="engine-dot engine-dot-firefox"></span>Camoucat Firefox
+                </button>
+                <button type="button" class="segmented-btn" data-engine="chromium">
+                  <span class="engine-dot engine-dot-chrome"></span>Chromium
+                </button>
+              </div>
+
+              <select id="profile-group-filter" class="select select-compact" aria-label="Lọc theo nhóm">
+                <option value="all">Tất cả nhóm</option>
+              </select>
+            </div>
+
+            <div class="toolbar-group toolbar-actions">
+              <div class="dropdown-wrap" id="quick-arrange-wrap">
+                <button type="button" id="btn-quick-arrange-toggle" class="btn btn-secondary">
+                  <svg viewBox="0 0 20 20" fill="none" class="icon-sm"><rect x="2.5" y="2.5" width="6.2" height="6.2" rx="1.2" stroke="currentColor" stroke-width="1.6"/><rect x="11.3" y="2.5" width="6.2" height="6.2" rx="1.2" stroke="currentColor" stroke-width="1.6"/><rect x="2.5" y="11.3" width="6.2" height="6.2" rx="1.2" stroke="currentColor" stroke-width="1.6"/><rect x="11.3" y="11.3" width="6.2" height="6.2" rx="1.2" stroke="currentColor" stroke-width="1.6"/></svg>
+                  <span>Xếp lưới (Grid)</span>
+                  <svg viewBox="0 0 16 16" fill="none" class="icon-xs"><path d="M4.5 6.5L8 10L11.5 6.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <div id="quick-arrange-menu" class="dropdown-menu hidden">
+                  <div class="dropdown-header">Xếp cửa sổ đang chạy</div>
+                  <button type="button" class="dropdown-item" data-quick-grid="auto">Lưới Tự động (Auto Grid)</button>
+                  <button type="button" class="dropdown-item" data-quick-grid="2x2">Lưới 2 × 2</button>
+                  <button type="button" class="dropdown-item" data-quick-grid="3x2">Lưới 3 × 2</button>
+                  <button type="button" class="dropdown-item" data-quick-grid="4x2">Lưới 4 × 2</button>
+                  <div class="dropdown-divider"></div>
+                  <button type="button" class="dropdown-item dropdown-item-accent" id="btn-open-full-tiler">Mở Synchronizer &amp; Tiler →</button>
+                </div>
+              </div>
+
+              <button type="button" id="btn-create-profile" class="btn btn-primary">
+                <svg viewBox="0 0 20 20" fill="none" class="icon-sm"><path d="M10 4V16M4 10H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                <span>Tạo Profile</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Bulk Action Bar -->
+          <div id="bulk-action-bar" class="bulk-bar hidden" aria-live="polite">
+            <div class="bulk-info">
+              <span class="bulk-count-pill"><strong id="bulk-selected-count">0</strong> đã chọn</span>
+              <button type="button" id="btn-bulk-clear" class="btn-link">Bỏ chọn</button>
+            </div>
+            <div class="bulk-actions">
+              <button type="button" class="btn btn-emerald btn-sm" data-bulk-action="launch">Mở (Launch)</button>
+              <button type="button" class="btn btn-amber btn-sm" data-bulk-action="stop">Dừng (Stop)</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-bulk-action="assign_proxy">Gán Proxy</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-bulk-action="assign_group">Gán Nhóm</button>
+              <button type="button" class="btn btn-danger btn-sm" data-bulk-action="delete">Xóa</button>
+            </div>
+          </div>
+
+          <!-- Profiles Table Card -->
+          <div class="card table-card">
+            <div class="table-scroll">
+              <table class="data-table" id="profiles-table">
+                <thead>
+                  <tr>
+                    <th class="col-check">
+                      <input type="checkbox" id="profiles-select-all" class="checkbox" aria-label="Chọn tất cả profile">
+                    </th>
+                    <th>Profile &amp; Ghi chú</th>
+                    <th>Nhân (Engine)</th>
+                    <th>HĐH</th>
+                    <th>Nhóm &amp; Thẻ</th>
+                    <th>Proxy</th>
+                    <th>Core</th>
+                    <th>Trạng thái</th>
+                    <th class="col-actions">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="profiles-tbody">
+                  <tr>
+                    <td colspan="9" class="empty-cell">Đang tải danh sách profile...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 2: PROXIES ==================== -->
+        <section id="view-proxies" class="view" aria-label="Quản lý Proxy">
+          <div class="card mb-4">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Thêm Proxy (Đơn lẻ hoặc Hàng loạt)</h2>
+                <p class="card-desc">Hỗ trợ định dạng: <code>host:port</code>, <code>host:port:user:pass</code>, <code>http://user:pass@host:port</code>, <code>socks5://user:pass@host:port</code> — mỗi dòng 1 proxy. Local Proxy Relay sẽ tự xử lý xác thực an toàn.</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <textarea id="proxy-bulk-input" class="textarea mono" rows="4" placeholder="103.120.10.5:8080:myuser:mypass&#10;socks5://user:pass@45.77.12.34:1080&#10;http://198.51.100.10:3128"></textarea>
+              <div class="form-footer-inline">
+                <span id="proxy-add-feedback" class="inline-feedback"></span>
+                <div class="btn-row">
+                  <button type="button" id="btn-proxy-clear-input" class="btn btn-ghost btn-sm">Xóa ô nhập</button>
+                  <button type="button" id="btn-proxy-add" class="btn btn-primary">
+                    <svg viewBox="0 0 20 20" fill="none" class="icon-sm"><path d="M10 4V16M4 10H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                    <span>Thêm vào Kho Proxy</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <div class="input-icon-wrap search-wrap">
+                <svg viewBox="0 0 20 20" fill="none" class="input-icon"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="M13.2 13.2L16.8 16.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                <input type="search" id="proxy-search" class="input" placeholder="Tìm host, IP, quốc gia, múi giờ...">
+              </div>
+              <select id="proxy-status-filter" class="select select-compact" aria-label="Lọc trạng thái proxy">
+                <option value="all">Tất cả trạng thái</option>
+                <option value="live">Live</option>
+                <option value="dead">Dead</option>
+                <option value="unchecked">Chưa kiểm tra</option>
+              </select>
+            </div>
+            <div class="toolbar-group toolbar-actions">
+              <button type="button" id="btn-check-selected-proxies" class="btn btn-secondary">Kiểm tra đã chọn (<span id="proxy-selected-count">0</span>)</button>
+              <button type="button" id="btn-check-all-proxies" class="btn btn-primary">Kiểm tra tất cả (Check All)</button>
+            </div>
+          </div>
+
+          <div class="card table-card">
+            <div class="table-scroll">
+              <table class="data-table" id="proxies-table">
+                <thead>
+                  <tr>
+                    <th class="col-check">
+                      <input type="checkbox" id="proxies-select-all" class="checkbox" aria-label="Chọn tất cả proxy">
+                    </th>
+                    <th>Giao thức</th>
+                    <th>Host : Port</th>
+                    <th>Xác thực</th>
+                    <th>Trạng thái</th>
+                    <th>Exit IP</th>
+                    <th>Quốc gia</th>
+                    <th>Múi giờ</th>
+                    <th>Độ trễ</th>
+                    <th class="col-actions">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="proxies-tbody">
+                  <tr>
+                    <td colspan="10" class="empty-cell">Chưa có proxy nào trong kho.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 3: SYNCHRONIZER & WINDOW TILER ==================== -->
+        <section id="view-sync" class="view" aria-label="Sắp xếp cửa sổ và Đồng bộ thao tác">
+          <div class="grid-2">
+            <!-- Panel A: Window Arrangement -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Sắp xếp cửa sổ (Window Tiler)</h2>
+                  <p class="card-desc">Chia lưới cửa sổ trình duyệt tự động theo màn hình (Hyprland / KDE / Sway / X11 / Win32).</p>
+                </div>
+                <button type="button" id="btn-refresh-monitors" class="btn btn-ghost btn-sm">Quét màn hình</button>
+              </div>
+              <div class="card-body stack-md">
+                <!-- Detected DE Info -->
+                <div class="info-strip">
+                  <div class="info-strip-item">
+                    <span class="label-xs">Hệ điều hành / DE</span>
+                    <strong id="tiler-de-label" class="mono-sm">Đang phát hiện...</strong>
+                  </div>
+                  <div class="info-strip-item">
+                    <span class="label-xs">Hỗ trợ xếp lưới</span>
+                    <span id="tiler-support-badge" class="badge badge-muted">...</span>
+                  </div>
+                </div>
+
+                <!-- Unsupported DE Warning (e.g. GNOME Wayland) -->
+                <div id="tiler-warning-banner" class="alert-banner alert-warning hidden">
+                  <svg viewBox="0 0 20 20" fill="none" class="icon-sm shrink-0"><path d="M10 3L18 17H2L10 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 8V12M10 14.5H10.01" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+                  <span id="tiler-warning-text"></span>
+                </div>
+
+                <!-- Monitor Selector -->
+                <div class="field">
+                  <label class="field-label" for="tiler-monitor-select">Màn hình đích (Monitor)</label>
+                  <select id="tiler-monitor-select" class="select">
+                    <option value="">Màn hình chính (Mặc định)</option>
+                  </select>
+                </div>
+
+                <!-- Preset Grid Buttons -->
+                <div class="field">
+                  <label class="field-label">Bố cục nhanh (Preset Grid)</label>
+                  <div class="preset-grid-row" id="tiler-presets">
+                    <button type="button" class="preset-btn active" data-preset="auto">Auto</button>
+                    <button type="button" class="preset-btn" data-preset="2x2" data-cols="2" data-rows="2">2 × 2</button>
+                    <button type="button" class="preset-btn" data-preset="3x2" data-cols="3" data-rows="2">3 × 2</button>
+                    <button type="button" class="preset-btn" data-preset="4x2" data-cols="4" data-rows="2">4 × 2</button>
+                  </div>
+                </div>
+
+                <!-- Custom Cols / Rows / Gap -->
+                <div class="grid-3">
+                  <div class="field">
+                    <label class="field-label" for="tiler-cols">Số cột (Cols)</label>
+                    <input type="number" id="tiler-cols" class="input" min="0" max="12" placeholder="Auto">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="tiler-rows">Số hàng (Rows)</label>
+                    <input type="number" id="tiler-rows" class="input" min="0" max="12" placeholder="Auto">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="tiler-gap">Khoảng cách (px)</label>
+                    <input type="number" id="tiler-gap" class="input" min="0" max="64" value="8">
+                  </div>
+                </div>
+
+                <!-- Running Profiles Picker -->
+                <div class="field">
+                  <div class="field-label-row">
+                    <label class="field-label">Chọn profile đang chạy để xếp (<span id="tiler-running-count">0</span>)</label>
+                    <button type="button" id="btn-tiler-select-all" class="btn-link">Chọn tất cả</button>
+                  </div>
+                  <div id="tiler-profile-list" class="checklist-box">
+                    <div class="empty-inline">Chưa có profile nào đang chạy.</div>
+                  </div>
+                </div>
+
+                <button type="button" id="btn-arrange-now" class="btn btn-primary btn-block">
+                  <svg viewBox="0 0 20 20" fill="none" class="icon-sm"><rect x="2.5" y="2.5" width="6.2" height="6.2" rx="1.2" stroke="currentColor" stroke-width="1.6"/><rect x="11.3" y="2.5" width="6.2" height="6.2" rx="1.2" stroke="currentColor" stroke-width="1.6"/><rect x="2.5" y="11.3" width="6.2" height="6.2" rx="1.2" stroke="currentColor" stroke-width="1.6"/><rect x="11.3" y="11.3" width="6.2" height="6.2" rx="1.2" stroke="currentColor" stroke-width="1.6"/></svg>
+                  <span>Sắp xếp ngay (Arrange Now)</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Panel B: Action Synchronizer -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Đồng bộ thao tác (Action Synchronizer)</h2>
+                  <p class="card-desc">Phản chiếu thao tác từ cửa sổ <strong>Master</strong> sang các <strong>Slaves</strong> kèm Random Jitter chống phát hiện.</p>
+                </div>
+                <span id="sync-status-pill" class="badge badge-muted">Chưa kích hoạt</span>
+              </div>
+              <div class="card-body stack-md">
+                <!-- Live Sync Banner -->
+                <div id="sync-live-banner" class="sync-banner sync-banner-idle">
+                  <div class="sync-banner-left">
+                    <span id="sync-live-dot" class="status-dot dot-muted"></span>
+                    <div>
+                      <div id="sync-live-title" class="sync-banner-title">Synchronizer đang dừng</div>
+                      <div id="sync-live-detail" class="sync-banner-detail">Chọn 1 Master và ít nhất 1 Slave đang bật Debug Port để bắt đầu.</div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Opt-in Debug Port Notice -->
+                <div class="alert-banner alert-info">
+                  <svg viewBox="0 0 20 20" fill="none" class="icon-sm shrink-0"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.6"/><path d="M10 9V14M10 6.5H10.01" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+                  <div>
+                    <strong>Chế độ Opt-in Debug:</strong> Profile mở bình thường <em>không mở port debug</em> để đạt điểm anti-detect sạch 100%. Để đồng bộ, hãy mở profile bằng nút <strong>Mở cho Sync/Debug</strong> bên dưới (không gọi <code>Runtime.enable</code> trên Slaves).
+                  </div>
+                </div>
+
+                <!-- Quick Launch Stopped Profiles for Sync -->
+                <details class="collapsible-box">
+                  <summary class="collapsible-summary">
+                    <span>Mở nhanh profile đã dừng với Debug Port cho Sync</span>
+                    <span class="badge badge-indigo" id="sync-stopped-count">0 đã dừng</span>
+                  </summary>
+                  <div class="collapsible-body">
+                    <div id="sync-launch-candidates" class="checklist-box checklist-box-sm">
+                      <div class="empty-inline">Không có profile nào đang dừng.</div>
+                    </div>
+                    <button type="button" id="btn-launch-selected-sync" class="btn btn-secondary btn-sm mt-2">
+                      Mở profile đã chọn cho Sync (Debug Port)
+                    </button>
+                  </div>
+                </details>
+
+                <!-- Master Picker -->
+                <div class="field">
+                  <label class="field-label" for="sync-master-select">Profile điều khiển chính (Master)</label>
+                  <select id="sync-master-select" class="select">
+                    <option value="">-- Chọn Master (profile đang chạy) --</option>
+                  </select>
+                </div>
+
+                <!-- Slaves Picker -->
+                <div class="field">
+                  <div class="field-label-row">
+                    <label class="field-label">Các profile nhận lệnh (Slaves)</label>
+                    <button type="button" id="btn-sync-select-all-slaves" class="btn-link">Chọn tất cả Slaves</button>
+                  </div>
+                  <div id="sync-slave-list" class="checklist-box">
+                    <div class="empty-inline">Chưa có profile đang chạy khác làm Slave.</div>
+                  </div>
+                </div>
+
+                <!-- Random Jitter Controls -->
+                <div class="subpanel">
+                  <div class="subpanel-title">Random Jitter (Chống đồng bộ máy móc)</div>
+                  <div class="jitter-row">
+                    <div class="jitter-header">
+                      <label for="sync-jitter-min">Độ trễ tối thiểu (<code>jitter_min_ms</code>)</label>
+                      <div class="jitter-num-wrap">
+                        <input type="number" id="sync-jitter-min" class="input input-xs" min="0" max="2000" value="50">
+                        <span>ms</span>
+                      </div>
+                    </div>
+                    <input type="range" id="sync-jitter-min-range" class="range" min="0" max="1000" step="10" value="50">
+                  </div>
+
+                  <div class="jitter-row">
+                    <div class="jitter-header">
+                      <label for="sync-jitter-max">Độ trễ tối đa (<code>jitter_max_ms</code>)</label>
+                      <div class="jitter-num-wrap">
+                        <input type="number" id="sync-jitter-max" class="input input-xs" min="0" max="3000" value="250">
+                        <span>ms</span>
+                      </div>
+                    </div>
+                    <input type="range" id="sync-jitter-max-range" class="range" min="0" max="1500" step="10" value="250">
+                  </div>
+
+                  <div class="jitter-row">
+                    <div class="jitter-header">
+                      <label for="sync-click-jitter">Độ lệch tọa độ click (<code>click_jitter_px</code>)</label>
+                      <div class="jitter-num-wrap">
+                        <input type="number" id="sync-click-jitter" class="input input-xs" min="0" max="20" value="3">
+                        <span>px</span>
+                      </div>
+                    </div>
+                    <input type="range" id="sync-click-jitter-range" class="range" min="0" max="15" step="1" value="3">
+                  </div>
+                </div>
+
+                <!-- Start / Stop Sync Button -->
+                <div class="btn-row">
+                  <button type="button" id="btn-sync-start" class="btn btn-emerald flex-1">Bắt đầu Đồng bộ (Start Sync)</button>
+                  <button type="button" id="btn-sync-stop" class="btn btn-danger flex-1 hidden">Dừng Đồng bộ (Stop Sync)</button>
+                </div>
+
+                <!-- Quick Broadcast URL Bar -->
+                <div class="field">
+                  <label class="field-label" for="sync-broadcast-url">Mở URL đồng loạt (Quick Broadcast URL)</label>
+                  <div class="input-action-row">
+                    <input type="url" id="sync-broadcast-url" class="input" placeholder="https://browserscan.net">
+                    <button type="button" id="btn-sync-navigate" class="btn btn-secondary">Mở đồng loạt</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 4: BROWSER CORES ==================== -->
+        <section id="view-cores" class="view" aria-label="Quản lý nhân trình duyệt">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <label class="toggle-wrap" title="Tự động kiểm tra và cập nhật nhân trình duyệt khi khởi động">
+                <input type="checkbox" id="cores-auto-update-toggle" class="toggle-input">
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                <span class="toggle-text">
+                  <strong>Tự động cập nhật Core (Auto-Update Core)</strong>
+                  <small>Giữ nguyên thông số phần cứng cũ nhờ Smart UA Sync</small>
+                </span>
+              </label>
+            </div>
+            <div class="toolbar-group">
+              <button type="button" id="btn-cores-check-updates" class="btn btn-primary">
+                <svg viewBox="0 0 20 20" fill="none" class="icon-sm"><path d="M15.8 10A5.8 5.8 0 1 1 14.1 5.9M14.1 3.2V6.1H11.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>Kiểm tra cập nhật (Check Updates)</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <!-- Camoucat (Firefox) Card -->
+            <div class="card core-card core-card-firefox" id="core-card-camoucat">
+              <div class="card-header">
+                <div class="core-header-title">
+                  <span class="engine-avatar engine-avatar-firefox" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M8.5 9.5C9.5 7 12.5 6.5 14.5 7.5C16.8 8.7 17.5 11.7 16 14C14.5 16.2 11.2 17 9 15.5C7.3 14.3 6.8 12.1 7.6 10.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                  </span>
+                  <div>
+                    <h2 class="card-title">Camoucat (Firefox Engine)</h2>
+                    <p class="card-desc">Nhân Camoufox / Camoucat chống phát hiện Fingerprint thuần C++</p>
+                  </div>
+                </div>
+                <span id="core-camoucat-active-badge" class="badge badge-muted">Chưa kích hoạt</span>
+              </div>
+
+              <div class="card-body stack-md">
+                <div class="info-strip">
+                  <div class="info-strip-item">
+                    <span class="label-xs">Phiên bản đang dùng (Active)</span>
+                    <strong id="core-camoucat-active-ver" class="mono-sm">—</strong>
+                  </div>
+                  <div class="info-strip-item">
+                    <span class="label-xs">Bản mới nhất trên GitHub</span>
+                    <strong id="core-camoucat-latest-ver" class="mono-sm">Chưa kiểm tra</strong>
+                  </div>
+                </div>
+
+                <!-- Install / Update Box -->
+                <div class="input-action-row">
+                  <input type="text" id="core-camoucat-install-ver" class="input mono-sm" placeholder="Phiên bản (để trống = bản mới nhất)">
+                  <button type="button" class="btn btn-primary" data-core-install="camoucat">Cài đặt / Cập nhật</button>
+                </div>
+
+                <!-- Live Task Progress -->
+                <div id="core-task-camoucat" class="progress-panel hidden">
+                  <div class="progress-header">
+                    <span id="core-task-camoucat-phase" class="progress-phase">Đang tải...</span>
+                    <strong id="core-task-camoucat-pct" class="mono-sm">0%</strong>
+                  </div>
+                  <div class="progress-track">
+                    <div id="core-task-camoucat-bar" class="progress-fill" style="width: 0%"></div>
+                  </div>
+                  <div id="core-task-camoucat-meta" class="progress-meta mono-xs"></div>
+                </div>
+
+                <!-- Activate upgrade option -->
+                <label class="checkbox-row">
+                  <input type="checkbox" id="core-camoucat-upgrade-auto" class="checkbox" checked>
+                  <span>Tự động nâng cấp các Profile chế độ <strong>Auto</strong> khi kích hoạt (Smart UA Sync)</span>
+                </label>
+
+                <!-- Installed Versions List -->
+                <div class="field">
+                  <label class="field-label">Các phiên bản đã cài</label>
+                  <div id="core-camoucat-list" class="version-list">
+                    <div class="empty-inline">Chưa có phiên bản Camoucat nào được cài đặt.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- fingerprint-chromium (Chrome) Card -->
+            <div class="card core-card core-card-chrome" id="core-card-chromium">
+              <div class="card-header">
+                <div class="core-header-title">
+                  <span class="engine-avatar engine-avatar-chrome" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3.4" stroke="currentColor" stroke-width="1.8"/><path d="M12 8.6H20.2M9 13.7L4.9 6.6M15 13.7L11 20.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </span>
+                  <div>
+                    <h2 class="card-title">fingerprint-chromium (Chrome)</h2>
+                    <p class="card-desc">Nhân Chromium (adryfish) hỗ trợ seed fingerprint &amp; Local Proxy Relay</p>
+                  </div>
+                </div>
+                <span id="core-chromium-active-badge" class="badge badge-muted">Chưa kích hoạt</span>
+              </div>
+
+              <div class="card-body stack-md">
+                <div class="info-strip">
+                  <div class="info-strip-item">
+                    <span class="label-xs">Phiên bản đang dùng (Active)</span>
+                    <strong id="core-chromium-active-ver" class="mono-sm">—</strong>
+                  </div>
+                  <div class="info-strip-item">
+                    <span class="label-xs">Bản mới nhất trên GitHub</span>
+                    <strong id="core-chromium-latest-ver" class="mono-sm">Chưa kiểm tra</strong>
+                  </div>
+                </div>
+
+                <!-- Install / Update Box -->
+                <div class="input-action-row">
+                  <input type="text" id="core-chromium-install-ver" class="input mono-sm" placeholder="Phiên bản (để trống = bản mới nhất)">
+                  <button type="button" class="btn btn-primary" data-core-install="chromium">Cài đặt / Cập nhật</button>
+                </div>
+
+                <!-- Live Task Progress -->
+                <div id="core-task-chromium" class="progress-panel hidden">
+                  <div class="progress-header">
+                    <span id="core-task-chromium-phase" class="progress-phase">Đang tải...</span>
+                    <strong id="core-task-chromium-pct" class="mono-sm">0%</strong>
+                  </div>
+                  <div class="progress-track">
+                    <div id="core-task-chromium-bar" class="progress-fill progress-fill-cyan" style="width: 0%"></div>
+                  </div>
+                  <div id="core-task-chromium-meta" class="progress-meta mono-xs"></div>
+                </div>
+
+                <!-- Activate upgrade option -->
+                <label class="checkbox-row">
+                  <input type="checkbox" id="core-chromium-upgrade-auto" class="checkbox" checked>
+                  <span>Tự động nâng cấp các Profile chế độ <strong>Auto</strong> khi kích hoạt (Smart UA Sync)</span>
+                </label>
+
+                <!-- Installed Versions List -->
+                <div class="field">
+                  <label class="field-label">Các phiên bản đã cài</label>
+                  <div id="core-chromium-list" class="version-list">
+                    <div class="empty-inline">Chưa có phiên bản fingerprint-chromium nào được cài đặt.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 5: BACKUP & RESTORE ==================== -->
+        <section id="view-backups" class="view" aria-label="Sao lưu và Khôi phục">
+          <div class="grid-2 grid-2-asym">
+            <!-- Create Backup Card -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Tạo bản sao lưu (Create Backup)</h2>
+                  <p class="card-desc">Dùng SQLite <code>VACUUM INTO</code> an toàn, mã hóa chuẩn <strong>AES-256-GCM + Argon2id</strong>.</p>
+                </div>
+              </div>
+              <div class="card-body stack-md">
+                <div class="field">
+                  <label class="field-label">Chế độ sao lưu</label>
+                  <div class="radio-card-grid">
+                    <label class="radio-card">
+                      <input type="radio" name="backup-mode" value="full" checked>
+                      <div>
+                        <strong>Full Backup</strong>
+                        <small>Toàn bộ DB, Proxies, Cài đặt &amp; mọi Profiles</small>
+                      </div>
+                    </label>
+                    <label class="radio-card">
+                      <input type="radio" name="backup-mode" value="selected">
+                      <div>
+                        <strong>Selected Profiles</strong>
+                        <small>Chỉ xuất các Profile được chọn</small>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+
+                <div id="backup-profile-picker-wrap" class="field hidden">
+                  <div class="field-label-row">
+                    <label class="field-label">Chọn Profile cần sao lưu</label>
+                    <button type="button" id="btn-backup-select-all" class="btn-link">Chọn tất cả</button>
+                  </div>
+                  <div id="backup-profile-list" class="checklist-box">
+                    <div class="empty-inline">Chưa có profile nào.</div>
+                  </div>
+                </div>
+
+                <div class="stack-sm">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="backup-exclude-cache" class="checkbox" checked>
+                    <span><strong>Exclude Cache (nhẹ hơn 70–90%)</strong> — lọc <code>Cache/</code>, <code>Code Cache/</code>, <code>cache2/</code></span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="backup-cross-os" class="checkbox" checked>
+                    <span><strong>Cross-OS Cookies Bundle (Linux ↔ Windows)</strong> — xuất kèm <code>cookies/&lt;profile_id&gt;.json</code> đã giải mã</span>
+                  </label>
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="backup-password">Mật khẩu mã hóa AES-256 (Tùy chọn)</label>
+                  <input type="password" id="backup-password" class="input" autocomplete="new-password" placeholder="Để trống nếu không mã hóa...">
+                  <span class="field-hint">Lưu ý: Nên dừng các profile đang chạy trước khi tạo backup để tránh file đang bị khóa.</span>
+                </div>
+
+                <button type="button" id="btn-create-backup" class="btn btn-primary btn-block">
+                  Tạo bản sao lưu ngay
+                </button>
+              </div>
+            </div>
+
+            <!-- Existing Backups List -->
+            <div class="card table-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Bản sao lưu hiện có (<code>data/backups/</code>)</h2>
+                  <p class="card-desc">Chọn bản sao lưu để khôi phục toàn bộ hoặc gộp thêm Profile.</p>
+                </div>
+                <button type="button" id="btn-refresh-backups" class="btn btn-ghost btn-sm">Làm mới</button>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table" id="backups-table">
+                  <thead>
+                    <tr>
+                      <th>Tên tệp</th>
+                      <th>Chế độ / Bảo mật</th>
+                      <th>Dung lượng</th>
+                      <th>Ngày tạo</th>
+                      <th class="col-actions">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody id="backups-tbody">
+                    <tr>
+                      <td colspan="5" class="empty-cell">Chưa có bản sao lưu nào trong data/backups/.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 6: MCP, API & DIAGNOSTICS ==================== -->
+        <section id="view-mcp" class="view" aria-label="MCP Server, Cài đặt và Chẩn đoán">
+          <!-- Section 1: MCP Config Snippets -->
+          <div class="card mb-4">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Kết nối AI Agent qua MCP (Antigravity / Codex / Claude Code)</h2>
+                <p class="card-desc">Sao chép cấu hình JSON chuẩn bên dưới cho chế độ <strong>Stdio (<code>--mcp</code>)</strong> hoặc <strong>Streamable HTTP (<code>/mcp</code>)</strong> kèm Bearer Token cục bộ.</p>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btn-toggle-mcp-token" class="btn btn-ghost btn-sm">Hiện Token</button>
+                <button type="button" id="btn-refresh-mcp" class="btn btn-secondary btn-sm">Tải lại Config</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="grid-2">
+                <!-- Stdio Snippet -->
+                <div class="code-card">
+                  <div class="code-card-header">
+                    <div>
+                      <strong>Stdio Mode (<code>--mcp</code>)</strong>
+                      <span class="badge badge-emerald">Khuyên dùng · Antigravity / Claude Code / Codex</span>
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-xs" data-copy-target="mcp-snippet-stdio">Sao chép JSON</button>
+                  </div>
+                  <pre id="mcp-snippet-stdio" class="code-block">Đang tải cấu hình MCP...</pre>
+                </div>
+
+                <!-- Streamable HTTP Snippet -->
+                <div class="code-card">
+                  <div class="code-card-header">
+                    <div>
+                      <strong>Streamable HTTP (<code>/mcp</code>)</strong>
+                      <span class="badge badge-cyan">Bearer Auth · Local 127.0.0.1</span>
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-mcp-http">Sao chép JSON</button>
+                  </div>
+                  <pre id="mcp-snippet-http" class="code-block">Đang tải cấu hình MCP...</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 2: Global Settings -->
+          <div class="card mb-4">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Cài đặt hệ thống (Global Settings)</h2>
+                <p class="card-desc">Cấu hình mặc định cho Core Auto-Update, Auto-Backup, Grid Tiling và Random Jitter.</p>
+              </div>
+              <button type="button" id="btn-save-settings" class="btn btn-primary btn-sm">Lưu cài đặt</button>
+            </div>
+            <div class="card-body">
+              <div class="grid-3">
+                <div class="subpanel stack-sm">
+                  <div class="subpanel-title">Cập nhật &amp; Sao lưu tự động</div>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-auto-update-cores" class="checkbox">
+                    <span>Tự động cập nhật Core (<code>auto_update_cores</code>)</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-auto-backup-enabled" class="checkbox">
+                    <span>Bật Auto-Backup định kỳ (<code>auto_backup_enabled</code>)</span>
+                  </label>
+                  <div class="field">
+                    <label class="field-label" for="set-auto-backup-keep">Số bản backup giữ lại (<code>auto_backup_keep</code>)</label>
+                    <input type="number" id="set-auto-backup-keep" class="input" min="1" max="100" value="5">
+                  </div>
+                </div>
+
+                <div class="subpanel stack-sm">
+                  <div class="subpanel-title">Lưới xếp cửa sổ mặc định</div>
+                  <div class="field">
+                    <label class="field-label" for="set-grid-cols">Số cột mặc định (<code>0 = Auto</code>)</label>
+                    <input type="number" id="set-grid-cols" class="input" min="0" max="12" value="0">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="set-grid-rows">Số hàng mặc định (<code>0 = Auto</code>)</label>
+                    <input type="number" id="set-grid-rows" class="input" min="0" max="12" value="0">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="set-grid-gap">Khoảng cách mặc định (px)</label>
+                    <input type="number" id="set-grid-gap" class="input" min="0" max="64" value="8">
+                  </div>
+                </div>
+
+                <div class="subpanel stack-sm">
+                  <div class="subpanel-title">Random Jitter mặc định</div>
+                  <div class="field">
+                    <label class="field-label" for="set-jitter-min">Trễ tối thiểu (ms)</label>
+                    <input type="number" id="set-jitter-min" class="input" min="0" max="2000" value="50">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="set-jitter-max">Trễ tối đa (ms)</label>
+                    <input type="number" id="set-jitter-max" class="input" min="0" max="3000" value="250">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="set-click-jitter">Độ lệch click (px)</label>
+                    <input type="number" id="set-click-jitter" class="input" min="0" max="20" value="3">
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 3: Live Diagnostics -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Chẩn đoán hệ thống &amp; Nhật ký JSON (Diagnostics)</h2>
+                <p class="card-desc">Dữ liệu đã tự động ẩn mật khẩu proxy &amp; auth token — sẵn sàng sao chép gửi AI Agent tự debug.</p>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btn-refresh-diagnostics" class="btn btn-secondary btn-sm">Làm mới (Refresh)</button>
+                <button type="button" id="btn-copy-diagnostics" class="btn btn-primary btn-sm">Sao chép Diagnostics cho AI</button>
+              </div>
+            </div>
+            <div class="card-body stack-md">
+              <!-- Health Summary Cards -->
+              <div class="diag-grid" id="diag-summary-grid">
+                <div class="diag-stat">
+                  <span class="label-xs">OS / Desktop Env</span>
+                  <strong id="diag-os-de" class="mono-sm">—</strong>
+                </div>
+                <div class="diag-stat">
+                  <span class="label-xs">Profile đang chạy</span>
+                  <strong id="diag-running-count" class="mono-sm">0</strong>
+                </div>
+                <div class="diag-stat">
+                  <span class="label-xs">Local Proxy Relays</span>
+                  <strong id="diag-relays-count" class="mono-sm">0</strong>
+                </div>
+                <div class="diag-stat">
+                  <span class="label-xs">Phiên bản App</span>
+                  <strong id="diag-app-version" class="mono-sm">—</strong>
+                </div>
+              </div>
+
+              <!-- Active Relays & Running Processes -->
+              <div class="grid-2">
+                <div class="subpanel">
+                  <div class="subpanel-title">Active Local Proxy Relays</div>
+                  <div id="diag-relays-list" class="mini-list">
+                    <div class="empty-inline">Không có relay nào đang hoạt động.</div>
+                  </div>
+                </div>
+                <div class="subpanel">
+                  <div class="subpanel-title">Running Profiles &amp; Ports</div>
+                  <div id="diag-running-list" class="mini-list">
+                    <div class="empty-inline">Không có profile nào đang chạy.</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Log Viewer -->
+              <div class="field">
+                <div class="log-toolbar">
+                  <div class="field-label">Nhật ký gần đây (<code>data/logs/app.jsonl</code>)</div>
+                  <div class="log-filters">
+                    <select id="diag-log-level" class="select select-xs" aria-label="Lọc mức độ log">
+                      <option value="ALL">Mọi mức độ</option>
+                      <option value="ERROR">ERROR</option>
+                      <option value="WARN">WARN</option>
+                      <option value="INFO">INFO</option>
+                      <option value="DEBUG">DEBUG</option>
+                    </select>
+                    <input type="search" id="diag-log-search" class="input input-xs" placeholder="Lọc từ khóa log...">
+                  </div>
+                </div>
+                <div id="diag-logs-box" class="log-console">
+                  <div class="empty-inline">Chưa có dòng log nào.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: CREATE / EDIT PROFILE ==================== -->
+  <div id="modal-profile" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-profile-title">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-profile-title" class="modal-title">Tạo Profile mới</h2>
+          <p class="modal-subtitle">Cấu hình Dual-Engine, Proxy Relay &amp; Anti-Detect Fingerprint thuần Rust.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal="modal-profile" aria-label="Đóng">✕</button>
+      </div>
+      <form id="form-profile" class="modal-body stack-md">
+        <input type="hidden" id="prof-id">
+
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label" for="prof-name">Tên Profile <span class="req">*</span></label>
+            <input type="text" id="prof-name" class="input" required placeholder="VD: FB Ads US #01">
+          </div>
+          <div class="field">
+            <label class="field-label" for="prof-os">Hệ điều hành giả lập (OS Target)</label>
+            <select id="prof-os" class="select">
+              <option value="windows">Windows (10/11)</option>
+              <option value="macos">macOS (Apple Silicon / Intel)</option>
+              <option value="linux">Linux (Desktop)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="field-label">Nhân trình duyệt (Browser Engine)</label>
+          <div class="radio-card-grid">
+            <label class="radio-card radio-card-firefox">
+              <input type="radio" name="prof-engine" value="camoucat" checked>
+              <div>
+                <strong>Camoucat (Firefox)</strong>
+                <small>Siêu sạch fingerprint C++, hỗ trợ BiDi</small>
+              </div>
+            </label>
+            <label class="radio-card radio-card-chrome">
+              <input type="radio" name="prof-engine" value="chromium">
+              <div>
+                <strong>Chromium (fingerprint-chromium)</strong>
+                <small>Tương thích mọi extension Chrome &amp; CDP</small>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label" for="prof-group">Nhóm (Group)</label>
+            <input type="text" id="prof-group" class="input" placeholder="VD: Marketing, Airdrop, TikTok...">
+          </div>
+          <div class="field">
+            <label class="field-label" for="prof-tags">Thẻ (Tags — phân cách bằng dấu phẩy)</label>
+            <input type="text" id="prof-tags" class="input" placeholder="us, warm, vip">
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label" for="prof-proxy">Proxy gán cho Profile</label>
+            <select id="prof-proxy" class="select">
+              <option value="">Direct (Không dùng Proxy)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label">Chính sách phiên bản Core</label>
+            <div class="inline-policy-row">
+              <select id="prof-core-policy" class="select">
+                <option value="auto">Auto (Bản Active mới nhất)</option>
+                <option value="pin">Pin (Cố định phiên bản)</option>
+              </select>
+              <input type="text" id="prof-core-version" class="input mono-sm hidden" list="core-version-suggestions" placeholder="VD: 159.0-beta.48">
+              <datalist id="core-version-suggestions"></datalist>
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="prof-notes">Ghi chú (Notes)</label>
+          <textarea id="prof-notes" class="textarea" rows="2" placeholder="Thông tin tài khoản, lưu ý sử dụng..."></textarea>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="prof-enable-debug" class="checkbox">
+          <span><strong>Bật Debug Port cho Sync / MCP</strong> (Opt-in — để trống nếu muốn điểm anti-detect sạch 100%)</span>
+        </label>
+
+        <!-- Fingerprint Preview JSON -->
+        <div class="field">
+          <div class="field-label-row">
+            <label class="field-label" for="prof-fp-json">Fingerprint Preview (JSON)</label>
+            <button type="button" id="btn-randomize-fp" class="btn btn-secondary btn-xs">
+              🎲 Ngẫu nhiên Fingerprint (Randomize)
+            </button>
+          </div>
+          <textarea id="prof-fp-json" class="textarea mono fp-preview" rows="6" readonly placeholder="Fingerprint chuẩn Rust sẽ tự động được sinh dựa trên Engine và OS khi lưu profile."></textarea>
+          <span id="prof-fp-hint" class="field-hint">Nhấn "Ngẫu nhiên Fingerprint" để tạo lại bộ thông số User-Agent, WebGL, Screen, Seed.</span>
+        </div>
+
+        <div id="prof-form-error" class="alert-banner alert-danger hidden"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-profile">Hủy</button>
+          <button type="button" id="btn-save-and-launch-profile" class="btn btn-emerald">Lưu &amp; Mở ngay</button>
+          <button type="submit" id="btn-save-profile" class="btn btn-primary">Lưu Profile</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: COOKIES IMPORT / EXPORT ==================== -->
+  <div id="modal-cookies" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-cookies-title">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-cookies-title" class="modal-title">Cookies Import / Export</h2>
+          <p id="modal-cookies-subtitle" class="modal-subtitle">Xuất hoặc nhập Cookie định dạng JSON chuẩn.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal="modal-cookies" aria-label="Đóng">✕</button>
+      </div>
+      <div class="modal-body stack-md">
+        <div class="btn-row space-between">
+          <div class="btn-row">
+            <span id="cookies-count-badge" class="badge badge-cyan">0 cookies</span>
+            <button type="button" id="btn-cookies-reload" class="btn btn-ghost btn-xs">Tải lại từ Profile</button>
+          </div>
+          <div class="btn-row">
+            <label class="btn btn-secondary btn-xs file-btn">
+              Chọn file .json
+              <input type="file" id="cookies-file-input" accept=".json,application/json" hidden>
+            </label>
+            <button type="button" id="btn-cookies-copy" class="btn btn-secondary btn-xs">Sao chép JSON</button>
+            <button type="button" id="btn-cookies-download" class="btn btn-secondary btn-xs">Tải xuống .json</button>
+          </div>
+        </div>
+
+        <textarea id="cookies-json-editor" class="textarea mono" rows="12" placeholder='[&#10;  { "name": "session", "value": "...", "domain": ".example.com", "path": "/" }&#10;]'></textarea>
+
+        <div id="cookies-modal-error" class="alert-banner alert-danger hidden"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-cookies">Đóng</button>
+          <button type="button" id="btn-cookies-import" class="btn btn-primary">Nhập Cookies vào Profile (Import)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: RESTORE BACKUP ==================== -->
+  <div id="modal-restore" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-restore-title">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-restore-title" class="modal-title">Khôi phục bản sao lưu (Restore)</h2>
+          <p id="modal-restore-filename" class="modal-subtitle mono-sm"></p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal="modal-restore" aria-label="Đóng">✕</button>
+      </div>
+      <form id="form-restore" class="modal-body stack-md">
+        <input type="hidden" id="restore-filename">
+
+        <div class="field">
+          <label class="field-label">Chế độ khôi phục</label>
+          <div class="radio-card-grid">
+            <label class="radio-card">
+              <input type="radio" name="restore-mode" value="merge" checked>
+              <div>
+                <strong>Merge Profiles</strong>
+                <small>Gộp thêm profile từ backup, giữ dữ liệu cũ</small>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="restore-mode" value="full">
+              <div>
+                <strong>Full Restore</strong>
+                <small>Khôi phục toàn bộ DB &amp; profiles (ghi đè)</small>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="restore-password">Mật khẩu giải mã AES-256 (nếu file được mã hóa)</label>
+          <input type="password" id="restore-password" class="input" placeholder="Nhập mật khẩu backup...">
+        </div>
+
+        <div class="alert-banner alert-warning">
+          <span>Hãy đảm bảo mọi trình duyệt đang chạy đã được dừng trước khi khôi phục.</span>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="restore-confirm" class="checkbox">
+          <span><strong>Tôi xác nhận muốn thực hiện khôi phục bản sao lưu này</strong> (<code>confirm: true</code>)</span>
+        </label>
+
+        <div id="restore-modal-error" class="alert-banner alert-danger hidden"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-restore">Hủy</button>
+          <button type="submit" id="btn-confirm-restore" class="btn btn-danger" disabled>Khôi phục ngay</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: BULK ASSIGN (PROXY / GROUP) ==================== -->
+  <div id="modal-bulk-assign" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-bulk-title">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h2 id="modal-bulk-title" class="modal-title">Gán hàng loạt</h2>
+        <button type="button" class="btn-icon" data-close-modal="modal-bulk-assign" aria-label="Đóng">✕</button>
+      </div>
+      <form id="form-bulk-assign" class="modal-body stack-md">
+        <input type="hidden" id="bulk-assign-type">
+        <p id="bulk-assign-desc" class="card-desc"></p>
+
+        <div id="bulk-proxy-field" class="field hidden">
+          <label class="field-label" for="bulk-proxy-select">Chọn Proxy đích</label>
+          <select id="bulk-proxy-select" class="select"></select>
+        </div>
+
+        <div id="bulk-group-field" class="field hidden">
+          <label class="field-label" for="bulk-group-input">Tên nhóm mới</label>
+          <input type="text" id="bulk-group-input" class="input" placeholder="VD: Facebook Ads, Airdrop...">
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-bulk-assign">Hủy</button>
+          <button type="submit" class="btn btn-primary">Áp dụng</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: CONFIRM DIALOG ==================== -->
+  <div id="modal-confirm" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-confirm-title">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h2 id="modal-confirm-title" class="modal-title">Xác nhận thao tác</h2>
+        <button type="button" class="btn-icon" data-close-modal="modal-confirm" aria-label="Đóng">✕</button>
+      </div>
+      <div class="modal-body stack-md">
+        <p id="modal-confirm-message" class="confirm-text"></p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-confirm">Hủy</button>
+          <button type="button" id="btn-modal-confirm-ok" class="btn btn-danger">Xác nhận</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

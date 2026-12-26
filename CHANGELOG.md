@@ -1,0 +1,60 @@
+# Changelog
+
+All notable changes to `camoufox-manager` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+> **Maintainer Rule:** Every SQLite schema migration, MCP tool addition/change, REST API contract change, or browser core compatibility update MUST be logged here.
+
+---
+
+## [0.1.0] - Unreleased
+
+### Added
+* **Dual-Engine Profile Manager (Pure Rust, Single Binary):**
+  * Native support for **Camoucat (Camoufox / Firefox)** via `CAMOU_CONFIG_1..N` / `CAMOU_PREFS_1..N` chunked env vars (`<= 2048` bytes/var) and **`adryfish/fingerprint-chromium`** via CLI flags (`--fingerprint`, `--fingerprint-platform`, `--fingerprint-brand`, `--host-resolver-rules`).
+  * Pure-Rust realistic fingerprint generator + **Smart UA Sync** (updates browser version tokens while preserving hardware/WebGL/canvas/screen identity).
+* **Built-in Local Proxy Relay (`src/proxy_relay.rs`):**
+  * Per-profile ephemeral `127.0.0.1:0` proxy forwarder handling HTTP CONNECT `Proxy-Authorization` and SOCKS5 RFC 1929 authentication with live hot-swap and zero credentials in browser CLI/prefs.
+  * Async Tokio proxy checker + local GeoIP (`maxminddb`).
+* **Native Desktop GUI & Custom Branding (`src/gui/`, `assets/`, `build.rs`, `scripts/install-desktop.sh`):**
+  * Pure-Rust Native Desktop GUI built with **`eframe 0.31` / `egui 0.31`** (`glow` + `wayland` + `x11`) as the default entrypoint, running Axum Local API + HTTP MCP in a background Tokio runtime (with `--headless` for server-only mode and `--mcp` for Stdio MCP).
+  * Embedded Vietnamese-capable **Noto Sans** fonts (`assets/fonts/NotoSans-{Regular,Bold}.ttf`) and custom cyber-fox shield app icon (`assets/icon-{64,256,512}.png`, `assets/icon.ico`, served on Web UI at `GET /icon.png`).
+  * Windows `.exe` icon & PE version metadata embedding via `build.rs` (`winresource`), plus Linux/CachyOS KDE application menu installer (`scripts/install-desktop.sh` + `assets/camoufox-manager.desktop.template`).
+* **Embedded Dark-Mode Web UI (`web/`):**
+  * Pure vanilla HTML5/CSS3/ES2022 dashboard embedded via `rust-embed` (Profiles, Proxies, Synchronizer & Window Tiler, Browser Cores, Backup & Restore, MCP & Diagnostics) with custom `/icon.png` branding.
+* **Cross-Platform Process & Window Management:**
+  * Windows: Win32 Job Objects (`CreateJobObjectW`) + `EnumWindows`/`SetWindowPos` multi-monitor grid tiling.
+  * Linux: Process groups + `--class` / `app_id` (`camou-prof-<id>`) tiling via Hyprland (`hyprctl`), KDE Plasma (`kdotool`/KWin), Sway (`swaymsg`), and X11 (`wmctrl`/`xdotool`), with explicit unsupported-compositor warning for GNOME Wayland.
+* **Opt-In Action Synchronizer (`src/synchronizer.rs`):**
+  * Zero debug ports opened on standard profile launch.
+  * Opt-in Master → Slave input/navigation sync using CDP without `Runtime.enable` (Chromium) and W3C WebDriver BiDi (Camoucat), with configurable human jitter (`50–300ms`, `±2–4px`).
+* **Safe Backup/Restore & Core Auto-Updater:**
+  * SQLite `VACUUM INTO` hot backups, engine-specific cache exclusion, optional AES-256-GCM + Argon2id encryption (`.cfbak`), and Cross-OS `cookies/<profile_id>.json` + `manifest.json` portability bundle (Linux ↔ Windows).
+  * Core auto-updater with GitHub `ETag` caching, optional `GITHUB_TOKEN`, resumable streaming downloads, SHA-256 verification, and atomic rename with rollback.
+* **MCP Server & Self-Diagnostics:**
+  * Dual-transport MCP JSON-RPC 2.0 server (`--mcp` Stdio + `/mcp` Streamable HTTP) with `127.0.0.1` binding, `Host`/`Origin` validation, Bearer token auth (`data/auth.token`), `confirm: true` guard on destructive tools, and `GET /api/diagnostics` / `get_diagnostics` with secret redaction.
+* **AI-Maintainable Documentation & CI:**
+  * `AGENTS.md`, `ARCHITECTURE.md`, `.agent/rules/rust-conventions.md`, `docs/PROTOCOL_NOTES.md`, `docs/TROUBLESHOOTING.md`, ADRs `0001–0004`, `run.sh`, and cross-platform GitHub Actions workflow (`.github/workflows/release.yml`).
+
+### Hardened & Fixed (QA Rounds)
+* **Wayland GUI & Launch Resilience:**
+  * Disabled `eframe` `vsync` on Linux Wayland (`src/gui/mod.rs`) to eliminate Mesa `eglSwapBuffers` `(Not Responding)` freezes on KDE Plasma.
+  * Anchored `AppPaths::detect()` to `current_exe()` (`src/config.rs`) and added `Path=`/`TryExec=` to `assets/camoufox-manager.desktop.template` so KDE menu launches never create stray `~/data/`.
+  * Added automatic Local API port fallback (`8765 -> 8766..8785 -> :0`) with amber startup toast in default GUI mode while keeping `--headless` and explicit `--port` strict.
+* **Native GUI & Web UI Polish:**
+  * Added pure-Rust Noto Sans TTF `cmap` glyph test (`all_gui_source_non_ascii_glyphs_are_supported_by_noto_sans`) and replaced all unsupported dingbats (`✕`/`→`/`↔`/`▼`/`▶`/`★`); fixed compact bottom-right LTR toasts and topbar stat chips.
+  * Consolidated Native GUI tables to 6 compact Profiles columns and 7 Proxies columns (zero clipping down to `1000×620` / KDE `1.25×`), bounded modal `ScrollArea` heights, added Core/Proxy delete confirmations + active-core delete protection + in-flight double-click guards, and closed view modals on tab switch.
+  * Fixed Web UI `1280×720` zero-overflow layout, Bulk Launch error reporting (`res.errors`), Global Settings `0` jitter persistence, Backup `Xóa` button, Restore modal reset/password validation, and `POST /api/profiles/{id}/randomize-fp` `{ os_target }` support.
+* **Backend Security, Launch Concurrency, Core, Proxy, Backup & Sync:**
+  * Added atomic `AppState::launching_profiles` RAII `LaunchGuard` (`409 Conflict` on concurrent double-launch, zero orphan processes) and `start_url`/`extra_args` CLI flag-injection guards across `service` and both engines (protecting ADR-0002).
+  * Enforced strict 32-bit `i32` bounds on `CAMOU_PREFS_*` integers (`CamoucatEngine::validate_camou_prefs` -> `fingerprint::validate_camou_prefs`), strict bracketed IPv6 + explicit `:port` + bulk deduplication in `proxy_checker.rs` and `add_proxies`.
+  * Fixed Windows GitHub release matcher excluding `darwin`/`macos` tokens and `extract_tar_safe` preserving validated internal relative symlinks on Unix.
+  * Fixed Camoucat BiDi sync restart via W3C `session.end` + awaited worker teardown + `connected_slaves.is_empty()` failure guard + `started_at`-keyed `action_registry`, and added Chromium Master Back/Forward (`Page.getNavigationHistory`).
+  * Preserved and re-discovered local host `core_versions` on `RestoreMode::Full` while pruning missing foreign cores (full offline test suite: **89/89 passing**).
+
+### Database Migrations
+* `migrations/0001_init.sql` (`PRAGMA user_version = 1`): Initial schema (`profiles`, `proxies`, `core_versions`, `settings`, `backup_history`) using portable relative paths.
+
+### Core Compatibility
+* Tested against **Camoucat `159.0-beta.48`** (Firefox-based) and **`adryfish/fingerprint-chromium`** latest Linux/Windows releases.

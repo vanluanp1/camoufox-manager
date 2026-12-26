@@ -1,0 +1,1485 @@
+pub mod api;
+pub mod backup;
+pub mod config;
+pub mod core_manager;
+pub mod db;
+pub mod engine;
+pub mod error;
+pub mod fingerprint;
+pub mod gui;
+pub mod mcp;
+pub mod models;
+pub mod process;
+pub mod proxy_checker;
+pub mod proxy_relay;
+pub mod synchronizer;
+pub mod window_tiler;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppResult;
+use crate::models::{ArrangeWindowsResult, EngineType, MonitorInfo, Profile};
+
+// ============================================================================
+// Core Architectural Traits (Modular Boundaries for Dual-Engine / Tiling / Sync)
+// ============================================================================
+
+/// Inputs passed to a `BrowserEngine` to construct the launch command & environment.
+#[derive(Debug, Clone)]
+pub struct LaunchContext {
+    pub profile: Profile,
+    /// Absolute directory containing the chosen core binary (resolved by `core_manager`).
+    pub core_dir: PathBuf,
+    /// Absolute path to the profile's user data directory (`data/profiles/<id>`).
+    pub user_data_dir: PathBuf,
+    /// Local proxy relay port on `127.0.0.1:<port>` if a proxy is attached to this profile.
+    pub relay_port: Option<u16>,
+    /// Opt-in debug port on `127.0.0.1:<port>` (MUST remain `None` for normal clean launches).
+    pub debug_port: Option<u16>,
+    /// Deterministic window class / `app_id` tag (`camou-prof-<id>`) for Linux tiling.
+    pub window_class: String,
+    pub start_url: Option<String>,
+    pub extra_args: Vec<String>,
+}
+
+/// Pure, OS-portable process spawn specification returned by `BrowserEngine::build_launch_spec`.
+#[derive(Debug, Clone)]
+pub struct LaunchSpec {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub working_dir: Option<PathBuf>,
+}
+
+/// Engine abstraction separating Camoucat (Firefox) and `fingerprint-chromium` (Chromium).
+pub trait BrowserEngine: Send + Sync {
+    fn engine_type(&self) -> EngineType;
+
+    /// Resolve the platform-specific executable path inside `core_dir`.
+    fn binary_path(&self, core_dir: &Path) -> PathBuf;
+
+    /// Construct the direct process spawn command and environment variables
+    /// (MUST spawn directly without `cmd.exe` or shell interpolation).
+    fn build_launch_spec(&self, ctx: &LaunchContext) -> AppResult<LaunchSpec>;
+
+    /// Directory names inside a profile's `user_data_dir` that can be safely omitted during backup.
+    fn cache_exclude_dirs(&self) -> &'static [&'static str];
+}
+
+/// Target window descriptor passed into `WindowTiler::arrange`.
+#[derive(Debug, Clone)]
+pub struct WindowTarget {
+    pub profile_id: String,
+    pub pid: u32,
+    pub window_class: String,
+}
+
+/// Computed rectangle in screen coordinates for a single tiled window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Compute a deterministic grid layout across `monitor`'s work area for `count` windows.
+pub fn compute_grid_rects(
+    monitor: &MonitorInfo,
+    count: usize,
+    cols: Option<u32>,
+    rows: Option<u32>,
+    gap: u32,
+) -> Vec<WindowRect> {
+    if count == 0 || monitor.work_width == 0 || monitor.work_height == 0 {
+        return Vec::new();
+    }
+
+    let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+    let (grid_cols, grid_rows) = match (cols.filter(|&c| c > 0), rows.filter(|&r| r > 0)) {
+        (Some(c), Some(r)) => (c, r),
+        (Some(c), None) => (c, count_u32.div_ceil(c).max(1)),
+        (None, Some(r)) => (count_u32.div_ceil(r).max(1), r),
+        (None, None) => {
+            let c = (count as f64).sqrt().ceil() as u32;
+            let c = c.max(1);
+            let r = count_u32.div_ceil(c).max(1);
+            (c, r)
+        }
+    };
+
+    let total_gap_x = gap.saturating_mul(grid_cols.saturating_add(1));
+    let total_gap_y = gap.saturating_mul(grid_rows.saturating_add(1));
+    let cell_w = monitor
+        .work_width
+        .saturating_sub(total_gap_x)
+        .checked_div(grid_cols)
+        .unwrap_or(1)
+        .max(100);
+    let cell_h = monitor
+        .work_height
+        .saturating_sub(total_gap_y)
+        .checked_div(grid_rows)
+        .unwrap_or(1)
+        .max(100);
+
+    let mut rects = Vec::with_capacity(count);
+    for idx in 0..count {
+        let slot = u32::try_from(idx).unwrap_or(0) % (grid_cols.saturating_mul(grid_rows).max(1));
+        let col = slot % grid_cols;
+        let row = slot / grid_cols;
+        let offset_x = gap.saturating_add(col.saturating_mul(cell_w.saturating_add(gap)));
+        let offset_y = gap.saturating_add(row.saturating_mul(cell_h.saturating_add(gap)));
+        rects.push(WindowRect {
+            x: monitor
+                .work_x
+                .saturating_add(i32::try_from(offset_x).unwrap_or(0)),
+            y: monitor
+                .work_y
+                .saturating_add(i32::try_from(offset_y).unwrap_or(0)),
+            width: cell_w,
+            height: cell_h,
+        });
+    }
+    rects
+}
+
+/// Cross-platform window tiling abstraction (Win32 API on Windows; Hyprland/KDE/Sway/X11 on Linux).
+#[async_trait]
+pub trait WindowTiler: Send + Sync {
+    fn desktop_environment(&self) -> String;
+    fn is_supported(&self) -> bool;
+    fn warning_message(&self) -> Option<String>;
+    async fn list_monitors(&self) -> AppResult<Vec<MonitorInfo>>;
+    async fn arrange(
+        &self,
+        targets: &[WindowTarget],
+        monitor: &MonitorInfo,
+        cols: Option<u32>,
+        rows: Option<u32>,
+        gap: u32,
+    ) -> AppResult<ArrangeWindowsResult>;
+}
+
+/// Mouse button enum for Action Synchronizer events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Normalized user input event captured from the Master profile and dispatched to Slaves.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SyncEvent {
+    MouseMove {
+        x: f64,
+        y: f64,
+    },
+    MouseDown {
+        x: f64,
+        y: f64,
+        button: MouseButton,
+    },
+    MouseUp {
+        x: f64,
+        y: f64,
+        button: MouseButton,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    },
+    KeyDown {
+        key: String,
+        code: String,
+        text: Option<String>,
+        modifiers: u32,
+    },
+    KeyUp {
+        key: String,
+        code: String,
+        modifiers: u32,
+    },
+    Navigate {
+        url: String,
+    },
+}
+
+/// Engine-specific protocol transport for Action Synchronizer:
+/// - Chromium: CDP (`Input.dispatch*`, `Page.navigate` — MUST NEVER call `Runtime.enable` on Slaves!)
+/// - Camoucat: W3C WebDriver BiDi (`input.performActions`, `browsingContext.navigate`).
+#[async_trait]
+pub trait SyncTransport: Send + Sync {
+    fn engine_type(&self) -> EngineType;
+    async fn connect(&mut self, ws_url: &str) -> AppResult<()>;
+    async fn dispatch_event(&mut self, event: &SyncEvent) -> AppResult<()>;
+    async fn navigate(&mut self, url: &str) -> AppResult<()>;
+    async fn close(&mut self) -> AppResult<()>;
+}
+
+// ============================================================================
+// Shared Service Orchestration (reused by both REST API and MCP Server)
+// ============================================================================
+
+pub mod service {
+    use std::collections::{HashMap, HashSet};
+    use std::fs;
+    use std::net::Ipv6Addr;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{json, Value};
+    use url::Url;
+    use uuid::Uuid;
+
+    use crate::config::{AppState, ProcessHandle, ProxyRelayHandle, RunningProfileEntry};
+    use crate::core_manager;
+    use crate::db::ProfileFilter;
+    use crate::engine;
+    use crate::error::{AppError, AppResult};
+    use crate::fingerprint;
+    use crate::models::{
+        now_rfc3339, AddProxyReq, BulkProfileAction, BulkProfileReq, CheckProxyReq, CorePolicy,
+        CreateProfileReq, DiagnosticsResponse, EngineType, GeoLocation, LaunchProfileReq,
+        LaunchResult, OsTarget, Profile, ProfileView, Proxy, ProxyProtocol, ProxyPublic,
+        ProxyStatus, UpdateProfileReq,
+    };
+    use crate::process;
+    use crate::proxy_checker;
+    use crate::proxy_relay::LocalProxyRelay;
+    use crate::synchronizer;
+    use crate::window_tiler;
+    use crate::LaunchContext;
+
+    /// Build a `ProfileView` combining persisted DB data with live runtime & proxy state.
+    pub fn build_profile_view(
+        profile: Profile,
+        proxies: &HashMap<String, Proxy>,
+        active_cores: &HashMap<EngineType, String>,
+        running: &HashMap<String, RunningProfileEntry>,
+    ) -> ProfileView {
+        let running_entry = running
+            .get(&profile.id)
+            .filter(|entry| entry.handle.is_alive());
+
+        let effective_core_version = match profile.core_policy {
+            CorePolicy::Pin => profile
+                .pinned_core_version
+                .clone()
+                .or_else(|| active_cores.get(&profile.engine).cloned()),
+            CorePolicy::Auto => active_cores.get(&profile.engine).cloned(),
+        };
+
+        let proxy_summary = profile
+            .proxy_id
+            .as_deref()
+            .and_then(|pid| proxies.get(pid))
+            .map(Proxy::to_summary);
+
+        ProfileView {
+            running: running_entry.is_some(),
+            pid: running_entry.map(|e| e.handle.pid()),
+            debug_enabled: running_entry.and_then(|e| e.debug_port).is_some(),
+            debug_port: running_entry.and_then(|e| e.debug_port),
+            relay_port: running_entry.and_then(|e| e.relay_port),
+            effective_core_version,
+            proxy_summary,
+            profile,
+        }
+    }
+
+    fn load_active_cores_map(state: &AppState) -> AppResult<HashMap<EngineType, String>> {
+        let mut map = HashMap::new();
+        for eng in [EngineType::Camoucat, EngineType::Chromium] {
+            if let Some(core) = state.db.get_active_core(eng)? {
+                map.insert(eng, core.version);
+            }
+        }
+        Ok(map)
+    }
+
+    fn apply_proxy_geo_if_available(fp: &mut crate::models::FingerprintConfig, proxy: &Proxy) {
+        if let (Some(lat), Some(lon)) = (proxy.latitude, proxy.longitude) {
+            let geo = GeoLocation {
+                latitude: lat,
+                longitude: lon,
+                accuracy: 25.0,
+            };
+            fingerprint::apply_geoip_to_fingerprint(
+                fp,
+                &geo,
+                proxy.country.as_deref(),
+                proxy.timezone.as_deref(),
+            );
+        } else if let Some(tz) = proxy.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
+            fp.timezone = tz.to_string();
+            if let Some(chrom) = fp.chromium.as_mut() {
+                chrom.timezone = tz.to_string();
+            }
+        }
+    }
+
+    pub async fn list_profile_views(
+        state: &AppState,
+        filter: Option<&ProfileFilter>,
+    ) -> AppResult<Vec<ProfileView>> {
+        let profiles = state.db.list_profiles(filter)?;
+        let proxies_map: HashMap<String, Proxy> = state
+            .db
+            .list_proxies()?
+            .into_iter()
+            .map(|p| (p.id.clone(), p))
+            .collect();
+        let active_cores = load_active_cores_map(state)?;
+        let running = state.running_profiles.read().await;
+
+        Ok(profiles
+            .into_iter()
+            .map(|p| build_profile_view(p, &proxies_map, &active_cores, &running))
+            .collect())
+    }
+
+    pub async fn get_profile_view(state: &AppState, profile_id: &str) -> AppResult<ProfileView> {
+        let profile = state.db.get_profile_required(profile_id)?;
+        let mut proxies_map = HashMap::new();
+        if let Some(pid) = &profile.proxy_id {
+            if let Some(proxy) = state.db.get_proxy(pid)? {
+                proxies_map.insert(proxy.id.clone(), proxy);
+            }
+        }
+        let active_cores = load_active_cores_map(state)?;
+        let running = state.running_profiles.read().await;
+        Ok(build_profile_view(
+            profile,
+            &proxies_map,
+            &active_cores,
+            &running,
+        ))
+    }
+
+    pub async fn create_profile(state: &AppState, req: CreateProfileReq) -> AppResult<ProfileView> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(AppError::BadRequest(
+                "profile name must not be empty".to_string(),
+            ));
+        }
+
+        let core_policy = req.core_policy.unwrap_or(CorePolicy::Auto);
+        let pinned_core_version = req
+            .pinned_core_version
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if core_policy == CorePolicy::Pin && pinned_core_version.is_none() {
+            return Err(AppError::BadRequest(
+                "pinned_core_version is required when core_policy is 'pin'".to_string(),
+            ));
+        }
+
+        let proxy_id = req
+            .proxy_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let attached_proxy = match &proxy_id {
+            Some(pid) => Some(
+                state
+                    .db
+                    .get_proxy(pid)?
+                    .ok_or_else(|| AppError::NotFound(format!("proxy {pid}")))?,
+            ),
+            None => None,
+        };
+
+        let os_target = req.os_target.unwrap_or(OsTarget::Windows);
+        let active_core_ver = match core_policy {
+            CorePolicy::Pin => pinned_core_version.clone(),
+            CorePolicy::Auto => state.db.get_active_core(req.engine)?.map(|c| c.version),
+        };
+
+        let mut fp = req.fingerprint.unwrap_or_else(|| {
+            fingerprint::generate_fingerprint(req.engine, os_target, active_core_ver.as_deref())
+        });
+        if let Some(proxy) = &attached_proxy {
+            apply_proxy_geo_if_available(&mut fp, proxy);
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let now = now_rfc3339();
+        let user_data_rel_path = format!("profiles/{id}");
+        let profile_dir = state.paths.resolve_rel(&user_data_rel_path)?;
+        fs::create_dir_all(&profile_dir)?;
+
+        let profile = Profile {
+            id: id.clone(),
+            name,
+            engine: req.engine,
+            os_target,
+            core_policy,
+            pinned_core_version,
+            fingerprint: fp,
+            proxy_id,
+            group_name: req.group_name.unwrap_or_default().trim().to_string(),
+            tags: req
+                .tags
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect(),
+            notes: req.notes.unwrap_or_default().trim().to_string(),
+            user_data_rel_path,
+            last_launched_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        state.db.create_profile(&profile)?;
+        tracing::info!(
+            profile_id = %profile.id,
+            engine = %profile.engine,
+            os = %profile.os_target,
+            "created browser profile"
+        );
+        get_profile_view(state, &id).await
+    }
+
+    pub async fn update_profile(
+        state: &AppState,
+        profile_id: &str,
+        req: UpdateProfileReq,
+    ) -> AppResult<ProfileView> {
+        let mut profile = state.db.get_profile_required(profile_id)?;
+        let old_proxy_id = profile.proxy_id.clone();
+        let old_os = profile.os_target;
+
+        if let Some(name) = req.name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::BadRequest(
+                    "profile name must not be empty".to_string(),
+                ));
+            }
+            profile.name = trimmed.to_string();
+        }
+        if let Some(os) = req.os_target {
+            profile.os_target = os;
+        }
+        if let Some(policy) = req.core_policy {
+            profile.core_policy = policy;
+        }
+        if let Some(pinned_opt) = req.pinned_core_version {
+            profile.pinned_core_version = pinned_opt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if profile.core_policy == CorePolicy::Pin && profile.pinned_core_version.is_none() {
+            return Err(AppError::BadRequest(
+                "pinned_core_version is required when core_policy is 'pin'".to_string(),
+            ));
+        }
+
+        let mut attached_proxy_for_geo: Option<Proxy> = None;
+        if let Some(proxy_opt) = req.proxy_id {
+            let normalized = proxy_opt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref pid) = normalized {
+                let proxy = state
+                    .db
+                    .get_proxy(pid)?
+                    .ok_or_else(|| AppError::NotFound(format!("proxy {pid}")))?;
+                attached_proxy_for_geo = Some(proxy);
+            }
+            profile.proxy_id = normalized;
+        }
+
+        if let Some(mut fp) = req.fingerprint {
+            fp.os = profile.os_target;
+            if let Some(proxy) = &attached_proxy_for_geo {
+                apply_proxy_geo_if_available(&mut fp, proxy);
+            }
+            profile.fingerprint = fp;
+        } else if profile.os_target != old_os {
+            let active_ver = match profile.core_policy {
+                CorePolicy::Pin => profile.pinned_core_version.clone(),
+                CorePolicy::Auto => state.db.get_active_core(profile.engine)?.map(|c| c.version),
+            };
+            let mut fp = fingerprint::generate_fingerprint(
+                profile.engine,
+                profile.os_target,
+                active_ver.as_deref(),
+            );
+            let geo_proxy = match attached_proxy_for_geo {
+                Some(proxy) => Some(proxy),
+                None => match &profile.proxy_id {
+                    Some(pid) => state.db.get_proxy(pid)?,
+                    None => None,
+                },
+            };
+            if let Some(proxy) = &geo_proxy {
+                apply_proxy_geo_if_available(&mut fp, proxy);
+            }
+            profile.fingerprint = fp;
+        } else {
+            profile.fingerprint.os = profile.os_target;
+            if let Some(proxy) = &attached_proxy_for_geo {
+                apply_proxy_geo_if_available(&mut profile.fingerprint, proxy);
+            }
+        }
+
+        if let Some(group) = req.group_name {
+            profile.group_name = group.trim().to_string();
+        }
+        if let Some(tags) = req.tags {
+            profile.tags = tags
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+        }
+        if let Some(notes) = req.notes {
+            profile.notes = notes.trim().to_string();
+        }
+
+        profile.updated_at = now_rfc3339();
+        state.db.update_profile(&profile)?;
+
+        // Hot-swap running profile's local proxy relay if proxy assignment changed.
+        if profile.proxy_id != old_proxy_id {
+            hotswap_profile_relay(state, &profile.id, profile.proxy_id.as_deref()).await?;
+        }
+
+        get_profile_view(state, &profile.id).await
+    }
+
+    pub async fn hotswap_profile_relay(
+        state: &AppState,
+        profile_id: &str,
+        proxy_id: Option<&str>,
+    ) -> AppResult<()> {
+        let relay = {
+            let relays = state.proxy_relays.read().await;
+            relays.get(profile_id).cloned()
+        };
+        if let Some(relay_handle) = relay {
+            let upstream = match proxy_id {
+                Some(pid) => state.db.get_proxy(pid)?,
+                None => None,
+            };
+            relay_handle.update_upstream(upstream)?;
+            tracing::info!(
+                profile_id = %profile_id,
+                relay_port = relay_handle.listen_port(),
+                has_proxy = proxy_id.is_some(),
+                "hot-swapped running profile proxy relay upstream"
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn clone_profile(state: &AppState, profile_id: &str) -> AppResult<ProfileView> {
+        let source = state.db.get_profile_required(profile_id)?;
+        let active_ver = match source.core_policy {
+            CorePolicy::Pin => source.pinned_core_version.clone(),
+            CorePolicy::Auto => state.db.get_active_core(source.engine)?.map(|c| c.version),
+        };
+        let mut fp = fingerprint::generate_fingerprint(
+            source.engine,
+            source.os_target,
+            active_ver.as_deref(),
+        );
+        if let Some(pid) = &source.proxy_id {
+            if let Some(proxy) = state.db.get_proxy(pid)? {
+                apply_proxy_geo_if_available(&mut fp, &proxy);
+            }
+        }
+
+        let new_id = Uuid::new_v4().to_string();
+        let now = now_rfc3339();
+        let rel_path = format!("profiles/{new_id}");
+        let profile_dir = state.paths.resolve_rel(&rel_path)?;
+        fs::create_dir_all(&profile_dir)?;
+
+        let cloned = Profile {
+            id: new_id.clone(),
+            name: format!("{} (Copy)", source.name),
+            engine: source.engine,
+            os_target: source.os_target,
+            core_policy: source.core_policy,
+            pinned_core_version: source.pinned_core_version,
+            fingerprint: fp,
+            proxy_id: source.proxy_id,
+            group_name: source.group_name,
+            tags: source.tags,
+            notes: source.notes,
+            user_data_rel_path: rel_path,
+            last_launched_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        state.db.create_profile(&cloned)?;
+        get_profile_view(state, &new_id).await
+    }
+
+    pub async fn randomize_profile_fingerprint(
+        state: &AppState,
+        profile_id: &str,
+    ) -> AppResult<ProfileView> {
+        randomize_profile_fingerprint_for_os(state, profile_id, None).await
+    }
+
+    pub async fn randomize_profile_fingerprint_for_os(
+        state: &AppState,
+        profile_id: &str,
+        os_override: Option<OsTarget>,
+    ) -> AppResult<ProfileView> {
+        let mut profile = state.db.get_profile_required(profile_id)?;
+        if let Some(target_os) = os_override {
+            profile.os_target = target_os;
+        }
+        let active_ver = match profile.core_policy {
+            CorePolicy::Pin => profile.pinned_core_version.clone(),
+            CorePolicy::Auto => state.db.get_active_core(profile.engine)?.map(|c| c.version),
+        };
+
+        let mut fp = fingerprint::generate_fingerprint(
+            profile.engine,
+            profile.os_target,
+            active_ver.as_deref(),
+        );
+        if let Some(pid) = &profile.proxy_id {
+            if let Some(proxy) = state.db.get_proxy(pid)? {
+                apply_proxy_geo_if_available(&mut fp, &proxy);
+            }
+        }
+        profile.fingerprint = fp;
+        profile.updated_at = now_rfc3339();
+        state.db.update_profile(&profile)?;
+        get_profile_view(state, profile_id).await
+    }
+
+    pub async fn delete_profile(state: &AppState, profile_id: &str) -> AppResult<bool> {
+        let Some(profile) = state.db.get_profile(profile_id)? else {
+            return Ok(false);
+        };
+
+        // Ensure running process and relay are stopped cleanly first.
+        let _ = stop_profile(state, profile_id).await;
+
+        let deleted = state.db.delete_profile(profile_id)?;
+        if deleted {
+            if let Ok(profile_dir) = state.paths.resolve_rel(&profile.user_data_rel_path) {
+                if profile_dir.exists() {
+                    if let Err(err) = fs::remove_dir_all(&profile_dir) {
+                        tracing::warn!(
+                            profile_id = %profile_id,
+                            error = %err,
+                            "failed to remove profile user data directory"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// RAII guard preventing concurrent TOCTOU double-launches for the same `profile_id`.
+    struct LaunchGuard {
+        in_flight: Arc<Mutex<HashSet<String>>>,
+        profile_id: String,
+    }
+
+    impl LaunchGuard {
+        fn acquire(
+            in_flight: &Arc<Mutex<HashSet<String>>>,
+            profile_id: &str,
+            profile_name: &str,
+        ) -> AppResult<Self> {
+            let mut set = in_flight
+                .lock()
+                .map_err(|_| AppError::Internal("launch guard mutex poisoned".to_string()))?;
+            if !set.insert(profile_id.to_string()) {
+                return Err(AppError::Conflict(format!(
+                    "profile '{profile_name}' is already launching"
+                )));
+            }
+            Ok(Self {
+                in_flight: Arc::clone(in_flight),
+                profile_id: profile_id.to_string(),
+            })
+        }
+    }
+
+    impl Drop for LaunchGuard {
+        fn drop(&mut self) {
+            if let Ok(mut set) = self.in_flight.lock() {
+                set.remove(&self.profile_id);
+            }
+        }
+    }
+
+    /// Validate optional `start_url` before passing to any browser CLI to block flag injection
+    /// (e.g. `--remote-debugging-port=19222`) and dangerous non-HTTP schemes.
+    pub fn validate_launch_start_url(raw: Option<&str>) -> AppResult<Option<String>> {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if trimmed.starts_with('-') {
+            return Err(AppError::BadRequest(
+                "start_url must not start with '-' (CLI flag injection blocked)".to_string(),
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(AppError::BadRequest(
+                "start_url must not contain control characters".to_string(),
+            ));
+        }
+        if trimmed.eq_ignore_ascii_case("about:blank") {
+            return Ok(Some("about:blank".to_string()));
+        }
+        let parsed = Url::parse(trimmed)
+            .map_err(|err| AppError::BadRequest(format!("invalid start_url '{trimmed}': {err}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(AppError::BadRequest(
+                "start_url must use http:// or https:// (or about:blank)".to_string(),
+            ));
+        }
+        Ok(Some(trimmed.to_string()))
+    }
+
+    /// Validate caller-supplied `extra_args` to preserve isolation and ADR-0002 opt-in debug.
+    pub fn validate_launch_extra_args(
+        args: &[String],
+        enable_debug: bool,
+    ) -> AppResult<Vec<String>> {
+        const ALWAYS_BLOCKED: &[&str] = &[
+            "-profile",
+            "--profile",
+            "--user-data-dir",
+            "--proxy-server",
+            "--proxy-pac-url",
+            "--no-proxy-server",
+            "--host-resolver-rules",
+        ];
+        const DEBUG_BLOCKED: &[&str] = &[
+            "--remote-debugging-port",
+            "-remote-debugging-port",
+            "--remote-debugging-pipe",
+            "-remote-debugging-pipe",
+            "--remote-debugging-address",
+            "--remote-allow-origins",
+            "-marionette",
+            "--marionette",
+            "-start-debugger-server",
+            "--start-debugger-server",
+            "-jsdebugger",
+            "--devtools",
+            "-devtools",
+            "--inspect",
+            "--inspect-brk",
+        ];
+
+        let mut cleaned = Vec::with_capacity(args.len());
+        for raw in args {
+            let arg = raw.trim();
+            if arg.is_empty() {
+                continue;
+            }
+            if arg.chars().any(char::is_control) {
+                return Err(AppError::BadRequest(
+                    "extra_args must not contain control characters".to_string(),
+                ));
+            }
+            let flag_key = arg.split('=').next().unwrap_or(arg).to_ascii_lowercase();
+            if ALWAYS_BLOCKED.contains(&flag_key.as_str()) {
+                return Err(AppError::BadRequest(format!(
+                    "extra_args flag '{flag_key}' is reserved by profile isolation"
+                )));
+            }
+            if !enable_debug
+                && (DEBUG_BLOCKED.contains(&flag_key.as_str())
+                    || flag_key.starts_with("--remote-debugging")
+                    || flag_key.starts_with("-remote-debugging"))
+            {
+                return Err(AppError::BadRequest(format!(
+                    "extra_args flag '{flag_key}' requires enable_debug: true (ADR-0002)"
+                )));
+            }
+            cleaned.push(arg.to_string());
+        }
+        Ok(cleaned)
+    }
+
+    /// Validate a structured proxy hostname / IPv4 / IPv6 address (rejects whitespace, empty, or malformed literals).
+    pub fn validate_proxy_host(raw: &str) -> AppResult<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::BadRequest(
+                "proxy host must not be empty".to_string(),
+            ));
+        }
+        if trimmed.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')
+        }) {
+            return Err(AppError::BadRequest(format!(
+                "invalid proxy host '{trimmed}': contains forbidden characters"
+            )));
+        }
+
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            let inner = rest.strip_suffix(']').ok_or_else(|| {
+                AppError::BadRequest(format!("malformed bracketed IPv6 host '{trimmed}'"))
+            })?;
+            let ip: Ipv6Addr = inner.parse().map_err(|_| {
+                AppError::BadRequest(format!("invalid IPv6 proxy host '{trimmed}'"))
+            })?;
+            return Ok(ip.to_string());
+        }
+
+        if trimmed.contains('[') || trimmed.contains(']') {
+            return Err(AppError::BadRequest(format!(
+                "malformed brackets in proxy host '{trimmed}'"
+            )));
+        }
+
+        if trimmed.contains(':') {
+            let ip: Ipv6Addr = trimmed.parse().map_err(|_| {
+                AppError::BadRequest(format!("invalid IPv6 proxy host '{trimmed}'"))
+            })?;
+            return Ok(ip.to_string());
+        }
+
+        if trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
+            return Err(AppError::BadRequest(format!(
+                "invalid proxy hostname '{trimmed}'"
+            )));
+        }
+
+        url::Host::parse(trimmed)
+            .map_err(|_| AppError::BadRequest(format!("invalid proxy host '{trimmed}'")))?;
+        Ok(trimmed.to_string())
+    }
+
+    /// Launch a profile using the appropriate Dual-Engine implementation, per-profile Local Proxy Relay,
+    /// opt-in debug port (ADR-0002), OS process/Job Object supervisor, and exit reaper.
+    pub async fn launch_profile(
+        state: Arc<AppState>,
+        profile_id: &str,
+        req: LaunchProfileReq,
+    ) -> AppResult<LaunchResult> {
+        let profile = state.db.get_profile_required(profile_id)?;
+
+        // Validate caller-supplied launch inputs before acquiring resources.
+        let safe_start_url = validate_launch_start_url(req.start_url.as_deref())?;
+        let safe_extra_args = validate_launch_extra_args(&req.extra_args, req.enable_debug)?;
+
+        // Atomically claim the in-flight launch slot (prevents TOCTOU concurrent double-launch).
+        let _launch_guard =
+            LaunchGuard::acquire(&state.launching_profiles, &profile.id, &profile.name)?;
+
+        // Check if already running (prune stale dead handle if exited).
+        {
+            let mut running = state.running_profiles.write().await;
+            if let Some(existing) = running.get(profile_id) {
+                if existing.handle.is_alive() {
+                    return Err(AppError::Conflict(format!(
+                        "profile '{}' is already running (PID {})",
+                        profile.name,
+                        existing.handle.pid()
+                    )));
+                }
+                running.remove(profile_id);
+            }
+        }
+
+        let (core_version, core_dir, _binary_path) =
+            core_manager::resolve_core_for_profile(&state, &profile)?;
+
+        let user_data_dir = state.paths.resolve_rel(&profile.user_data_rel_path)?;
+        fs::create_dir_all(&user_data_dir)?;
+
+        let upstream_proxy = match &profile.proxy_id {
+            Some(pid) => state.db.get_proxy(pid)?,
+            None => None,
+        };
+
+        // Always start a per-profile local loopback proxy relay so both authenticated proxies
+        // AND live hot-swap (Direct <-> Proxy) work without browser restarts.
+        let relay = LocalProxyRelay::start(profile.id.clone(), upstream_proxy).await?;
+        let relay_port = relay.port();
+        let relay_arc: Arc<dyn ProxyRelayHandle> = Arc::new(relay);
+
+        // ADR-0002: opt-in debugging port ONLY when explicitly requested.
+        let debug_port = if req.enable_debug {
+            Some(engine::find_free_local_port()?)
+        } else {
+            None
+        };
+
+        let window_class = engine::window_class_for_profile(&profile.id);
+        let launch_ctx = LaunchContext {
+            profile: profile.clone(),
+            core_dir,
+            user_data_dir,
+            relay_port: Some(relay_port),
+            debug_port,
+            window_class: window_class.clone(),
+            start_url: safe_start_url,
+            extra_args: safe_extra_args,
+        };
+
+        let browser_engine = engine::engine_for(profile.engine);
+        let spec = match browser_engine.build_launch_spec(&launch_ctx) {
+            Ok(s) => s,
+            Err(err) => {
+                relay_arc.shutdown();
+                return Err(err);
+            }
+        };
+
+        let managed = match process::spawn_from_spec(&spec, Some(&window_class)) {
+            Ok(proc_handle) => proc_handle,
+            Err(err) => {
+                relay_arc.shutdown();
+                return Err(err);
+            }
+        };
+
+        let pid = managed.pid();
+        let started_at = now_rfc3339();
+        let ws_endpoint = debug_port.map(|port| match profile.engine {
+            EngineType::Chromium => format!("http://127.0.0.1:{port}/json"),
+            EngineType::Camoucat => format!("ws://127.0.0.1:{port}/session"),
+        });
+
+        let entry = RunningProfileEntry {
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            engine: profile.engine,
+            core_version: core_version.clone(),
+            window_class: window_class.clone(),
+            debug_port,
+            ws_endpoint: ws_endpoint.clone(),
+            relay_port: Some(relay_port),
+            started_at: started_at.clone(),
+            handle: Arc::clone(&managed) as Arc<dyn ProcessHandle>,
+        };
+
+        {
+            let mut running = state.running_profiles.write().await;
+            running.insert(profile.id.clone(), entry);
+        }
+        {
+            let mut relays = state.proxy_relays.write().await;
+            if let Some(old_relay) = relays.insert(profile.id.clone(), relay_arc) {
+                old_relay.shutdown();
+            }
+        }
+
+        let _watcher = process::spawn_exit_watcher(Arc::clone(&state), profile.id.clone(), managed);
+        let _ = state.db.touch_profile_launched(&profile.id, &started_at);
+
+        tracing::info!(
+            profile_id = %profile.id,
+            engine = %profile.engine,
+            pid = pid,
+            core_version = %core_version,
+            relay_port = relay_port,
+            debug_port = ?debug_port,
+            "launched browser profile"
+        );
+
+        Ok(LaunchResult {
+            profile_id: profile.id,
+            engine: profile.engine,
+            pid,
+            core_version,
+            relay_port: Some(relay_port),
+            debug_port,
+            ws_endpoint,
+            window_class,
+            started_at,
+        })
+    }
+
+    pub async fn stop_profile(state: &AppState, profile_id: &str) -> AppResult<bool> {
+        process::stop_profile_process(state, profile_id).await
+    }
+
+    pub async fn bulk_profiles(state: Arc<AppState>, req: BulkProfileReq) -> AppResult<Value> {
+        if req.ids.is_empty() {
+            return Err(AppError::BadRequest("ids must not be empty".to_string()));
+        }
+
+        match req.action {
+            BulkProfileAction::Launch => {
+                let mut launched = Vec::new();
+                let mut errors = Vec::new();
+                for id in &req.ids {
+                    match launch_profile(
+                        Arc::clone(&state),
+                        id,
+                        LaunchProfileReq {
+                            enable_debug: req.enable_debug,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    {
+                        Ok(res) => launched.push(res),
+                        Err(err) => errors.push(json!({ "id": id, "error": err.to_string() })),
+                    }
+                }
+                Ok(json!({ "action": "launch", "launched": launched, "errors": errors }))
+            }
+            BulkProfileAction::Stop => {
+                let mut stopped = 0usize;
+                for id in &req.ids {
+                    if stop_profile(&state, id).await.unwrap_or(false) {
+                        stopped += 1;
+                    }
+                }
+                Ok(json!({ "action": "stop", "stopped": stopped }))
+            }
+            BulkProfileAction::AssignProxy => {
+                let proxy_id = req
+                    .proxy_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(pid) = proxy_id {
+                    if state.db.get_proxy(pid)?.is_none() {
+                        return Err(AppError::NotFound(format!("proxy {pid}")));
+                    }
+                }
+                let updated = state.db.bulk_assign_proxy(&req.ids, proxy_id)?;
+                for id in &req.ids {
+                    let _ = hotswap_profile_relay(&state, id, proxy_id).await;
+                }
+                Ok(json!({ "action": "assign_proxy", "updated": updated }))
+            }
+            BulkProfileAction::AssignGroup => {
+                let group = req.group_name.as_deref().unwrap_or("").trim();
+                let updated = state.db.bulk_assign_group(&req.ids, group)?;
+                Ok(json!({ "action": "assign_group", "updated": updated }))
+            }
+            BulkProfileAction::Delete => {
+                if !req.confirm {
+                    return Err(AppError::BadRequest(
+                        "confirm: true is required for bulk delete".to_string(),
+                    ));
+                }
+                let mut deleted = 0usize;
+                for id in &req.ids {
+                    if delete_profile(&state, id).await.unwrap_or(false) {
+                        deleted += 1;
+                    }
+                }
+                Ok(json!({ "action": "delete", "deleted": deleted }))
+            }
+        }
+    }
+
+    pub fn add_proxies(state: &AppState, req: AddProxyReq) -> AppResult<Value> {
+        let mut to_insert = Vec::new();
+        let mut parse_errors = Vec::new();
+
+        if let Some(raw) = req.raw_lines.as_deref().filter(|s| !s.trim().is_empty()) {
+            let (parsed, errors) = proxy_checker::parse_proxy_bulk(raw);
+            parse_errors.extend(errors);
+            for item in parsed {
+                to_insert.push(item.to_proxy(req.name.clone()));
+            }
+        } else if let (Some(host), Some(port)) = (req.host.as_deref(), req.port) {
+            if port == 0 {
+                return Err(AppError::BadRequest(
+                    "proxy port must be between 1 and 65535".to_string(),
+                ));
+            }
+            let valid_host = validate_proxy_host(host)?;
+            let now = now_rfc3339();
+            to_insert.push(Proxy {
+                id: Uuid::new_v4().to_string(),
+                name: req.name.unwrap_or_default().trim().to_string(),
+                protocol: req.protocol.unwrap_or(ProxyProtocol::Http),
+                host: valid_host,
+                port,
+                username: req
+                    .username
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                password: req.password.filter(|s| !s.is_empty()),
+                status: ProxyStatus::Unchecked,
+                exit_ip: None,
+                country: None,
+                region: None,
+                city: None,
+                timezone: None,
+                latitude: None,
+                longitude: None,
+                latency_ms: None,
+                last_checked_at: None,
+                created_at: now.clone(),
+                updated_at: now,
+            });
+        } else {
+            return Err(AppError::BadRequest(
+                "provide raw_lines or host + port".to_string(),
+            ));
+        }
+
+        if to_insert.is_empty() {
+            return Err(AppError::BadRequest(if parse_errors.is_empty() {
+                "no valid proxies found in input".to_string()
+            } else {
+                format!("failed to parse proxies: {}", parse_errors.join("; "))
+            }));
+        }
+
+        let added = state.db.create_proxies_batch(&to_insert)?;
+        let public_proxies: Vec<ProxyPublic> = to_insert.iter().map(Proxy::to_public).collect();
+        Ok(json!({
+            "added": added,
+            "count": added,
+            "proxies": public_proxies,
+            "errors": parse_errors,
+        }))
+    }
+
+    pub async fn check_proxies(
+        state: &AppState,
+        req: CheckProxyReq,
+    ) -> AppResult<Vec<ProxyPublic>> {
+        let targets: Vec<Proxy> = if req.ids.is_empty() {
+            state.db.list_proxies()?
+        } else {
+            let mut out = Vec::new();
+            for id in &req.ids {
+                if let Some(proxy) = state.db.get_proxy(id)? {
+                    out.push(proxy);
+                }
+            }
+            out
+        };
+
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let results =
+            proxy_checker::check_proxies_concurrent(targets, state.paths.geoip_path.clone(), 16)
+                .await;
+
+        let mut updated_ids = Vec::with_capacity(results.len());
+        let mut live_geo_by_proxy: HashMap<String, Proxy> = HashMap::new();
+
+        for (id, update) in results {
+            let _ = state.db.update_proxy_check_result(&id, &update);
+            updated_ids.push(id.clone());
+            if update.status == ProxyStatus::Live {
+                if let Ok(Some(reloaded)) = state.db.get_proxy(&id) {
+                    if reloaded.latitude.is_some() || reloaded.timezone.is_some() {
+                        live_geo_by_proxy.insert(id, reloaded);
+                    }
+                }
+            }
+        }
+
+        // Auto-sync discovered GeoIP info into stopped profiles using checked live proxies.
+        if !live_geo_by_proxy.is_empty() {
+            if let Ok(profiles) = state.db.list_profiles(None) {
+                let running = state.running_profiles.read().await;
+                for mut profile in profiles {
+                    if running.contains_key(&profile.id) {
+                        continue;
+                    }
+                    if let Some(pid) = &profile.proxy_id {
+                        if let Some(proxy) = live_geo_by_proxy.get(pid) {
+                            apply_proxy_geo_if_available(&mut profile.fingerprint, proxy);
+                            profile.updated_at = now_rfc3339();
+                            let _ = state.db.update_profile(&profile);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(updated_ids.len());
+        for id in updated_ids {
+            if let Some(proxy) = state.db.get_proxy(&id)? {
+                out.push(proxy.to_public());
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn build_diagnostics(state: &AppState) -> AppResult<DiagnosticsResponse> {
+        let tiler = window_tiler::platform_tiler();
+        let mut active_cores = HashMap::new();
+        for eng in [EngineType::Camoucat, EngineType::Chromium] {
+            if let Some(core) = state.db.get_active_core(eng)? {
+                active_cores.insert(eng.as_str().to_string(), core.version);
+            }
+        }
+
+        let running_profiles = state.running_profile_diags().await;
+        let active_relays = state.active_relay_diags().await;
+        let sync_status = synchronizer::get_sync_status(state).await;
+        let recent_logs = state.log_buffer.recent(100);
+
+        Ok(DiagnosticsResponse {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            desktop_env: tiler.desktop_environment(),
+            tiling_supported: tiler.is_supported(),
+            data_dir: state.paths.data_dir.to_string_lossy().into_owned(),
+            geoip_available: state.paths.geoip_path.as_ref().is_some_and(|p| p.is_file()),
+            active_cores,
+            running_profiles,
+            active_relays,
+            sync_status,
+            recent_logs,
+        })
+    }
+
+    /// Gracefully stop sync session, all running browser processes, and all local proxy relays.
+    pub async fn shutdown_all(state: &AppState) {
+        let _ = synchronizer::stop_sync(state).await;
+
+        let running_ids: Vec<String> = {
+            let guard = state.running_profiles.read().await;
+            guard.keys().cloned().collect()
+        };
+        for id in running_ids {
+            if let Err(err) = stop_profile(state, &id).await {
+                tracing::warn!(profile_id = %id, error = %err, "error stopping profile during shutdown");
+            }
+        }
+
+        let leftover_relays: Vec<Arc<dyn ProxyRelayHandle>> = {
+            let mut guard = state.proxy_relays.write().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for relay in leftover_relays {
+            relay.shutdown();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_grid_rects_produces_non_overlapping_cells() {
+        let monitor = MonitorInfo {
+            id: "0".into(),
+            name: "Primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 40,
+            work_width: 1920,
+            work_height: 1040,
+            scale: 1.0,
+            is_primary: true,
+        };
+        let rects = compute_grid_rects(&monitor, 4, Some(2), Some(2), 10);
+        assert_eq!(rects.len(), 4);
+        assert_eq!(
+            rects[0],
+            WindowRect {
+                x: 10,
+                y: 50,
+                width: 945,
+                height: 505
+            }
+        );
+        assert_eq!(
+            rects[1],
+            WindowRect {
+                x: 965,
+                y: 50,
+                width: 945,
+                height: 505
+            }
+        );
+        assert_eq!(
+            rects[2],
+            WindowRect {
+                x: 10,
+                y: 565,
+                width: 945,
+                height: 505
+            }
+        );
+        assert_eq!(
+            rects[3],
+            WindowRect {
+                x: 965,
+                y: 565,
+                width: 945,
+                height: 505
+            }
+        );
+    }
+
+    #[test]
+    fn launch_start_url_and_extra_args_block_flag_injection_and_adr0002_bypass() {
+        // start_url checks
+        assert_eq!(
+            service::validate_launch_start_url(None).expect("none"),
+            None
+        );
+        assert_eq!(
+            service::validate_launch_start_url(Some("   ")).expect("empty"),
+            None
+        );
+        assert_eq!(
+            service::validate_launch_start_url(Some("https://browserscan.net")).expect("https"),
+            Some("https://browserscan.net".to_string())
+        );
+        assert_eq!(
+            service::validate_launch_start_url(Some("about:blank")).expect("blank"),
+            Some("about:blank".to_string())
+        );
+        assert!(service::validate_launch_start_url(Some("--remote-debugging-port=19222")).is_err());
+        assert!(service::validate_launch_start_url(Some("-marionette")).is_err());
+        assert!(service::validate_launch_start_url(Some("javascript:alert(1)")).is_err());
+        assert!(service::validate_launch_start_url(Some("file:///etc/passwd")).is_err());
+
+        // extra_args checks
+        assert!(service::validate_launch_extra_args(
+            &["--remote-debugging-port=19222".to_string()],
+            false
+        )
+        .is_err());
+        assert!(service::validate_launch_extra_args(
+            &["--remote-debugging-pipe".to_string()],
+            false
+        )
+        .is_err());
+        assert!(service::validate_launch_extra_args(
+            &["--user-data-dir=/tmp/evil".to_string()],
+            true
+        )
+        .is_err());
+        assert!(service::validate_launch_extra_args(&["-profile".to_string()], true).is_err());
+        assert_eq!(
+            service::validate_launch_extra_args(&["--mute-audio".to_string()], false)
+                .expect("safe arg"),
+            vec!["--mute-audio".to_string()]
+        );
+    }
+
+    #[test]
+    fn structured_proxy_host_validation_rejects_whitespace_and_malformed_hosts() {
+        assert_eq!(
+            service::validate_proxy_host("198.51.100.1").expect("ipv4"),
+            "198.51.100.1"
+        );
+        assert_eq!(
+            service::validate_proxy_host("proxy.example.com").expect("domain"),
+            "proxy.example.com"
+        );
+        assert_eq!(
+            service::validate_proxy_host("[2001:db8::1]").expect("ipv6 bracket"),
+            "2001:db8::1"
+        );
+        assert_eq!(service::validate_proxy_host("::1").expect("ipv6"), "::1");
+
+        assert!(service::validate_proxy_host("bad host with spaces").is_err());
+        assert!(service::validate_proxy_host("[]").is_err());
+        assert!(service::validate_proxy_host("[bad host]").is_err());
+        assert!(service::validate_proxy_host("").is_err());
+        assert!(service::validate_proxy_host("http://1.2.3.4").is_err());
+    }
+
+    #[tokio::test]
+    async fn launch_profile_blocks_concurrent_inflight_double_launch() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut paths = crate::config::AppPaths::from_root(tmp.path().to_path_buf());
+        paths.system_camoucat_cache = None;
+        paths.ensure_dirs().expect("dirs");
+        let db = crate::db::Database::open_in_memory().expect("db");
+        let state = std::sync::Arc::new(crate::config::AppState::from_parts(
+            paths,
+            db,
+            "tok".to_string(),
+        ));
+
+        let created = service::create_profile(
+            &state,
+            crate::models::CreateProfileReq {
+                name: "Race Test".to_string(),
+                engine: EngineType::Camoucat,
+                os_target: Some(crate::models::OsTarget::Linux),
+                core_policy: Some(crate::models::CorePolicy::Pin),
+                pinned_core_version: Some("nonexistent-test-core".to_string()),
+                fingerprint: None,
+                proxy_id: None,
+                group_name: None,
+                tags: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect("create");
+
+        // Simulate an in-flight launch already holding the slot.
+        {
+            let mut guard = state.launching_profiles.lock().expect("lock");
+            guard.insert(created.profile.id.clone());
+        }
+
+        let err = service::launch_profile(
+            std::sync::Arc::clone(&state),
+            &created.profile.id,
+            crate::models::LaunchProfileReq::default(),
+        )
+        .await
+        .expect_err("concurrent launch must be rejected");
+        assert!(
+            matches!(err, crate::error::AppError::Conflict(_)),
+            "expected Conflict, got {err:?}"
+        );
+
+        // Release simulated slot and verify a failing launch (no core installed) also releases its
+        // RAII guard cleanly instead of wedging the profile.
+        {
+            let mut guard = state.launching_profiles.lock().expect("lock");
+            guard.remove(&created.profile.id);
+        }
+        let fail_err = service::launch_profile(
+            std::sync::Arc::clone(&state),
+            &created.profile.id,
+            crate::models::LaunchProfileReq::default(),
+        )
+        .await
+        .expect_err("missing core should fail cleanly");
+        assert!(
+            !matches!(fail_err, crate::error::AppError::Conflict(_)),
+            "should fail on missing core, not Conflict"
+        );
+        assert!(
+            !state
+                .launching_profiles
+                .lock()
+                .expect("lock")
+                .contains(&created.profile.id),
+            "RAII LaunchGuard must release slot on launch error"
+        );
+    }
+}

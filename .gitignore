@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+
+# Local virtualenvs
+/.venv/
+
+# Portable runtime data, secrets, databases & backups
+/data/
+auth.token
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+*.jsonl
+*.jsonl.*
+*.cfbak
+*.bak
+*.tmp
+*.download
+
+# OS metadata
+.DS_Store
+Thumbs.db

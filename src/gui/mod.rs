@@ -1,0 +1,1295 @@
+mod backup;
+mod cores;
+mod mcp_diag;
+mod profiles;
+mod proxies;
+mod sync_tiler;
+pub mod theme;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle,
+    TextureOptions, Vec2,
+};
+
+use crate::backup as backup_svc;
+use crate::config::AppState;
+use crate::core_manager;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AppSettings, ArrangeWindowsResult, BackupInfo, CookieItem, CoreStatusResponse, CoreTaskState,
+    CoreTaskStatus, DiagnosticsResponse, EngineType, LaunchResult, MonitorsResponse, ProfileView,
+    ProxyPublic, ProxyStatus, SyncStatus,
+};
+use crate::service;
+use crate::synchronizer;
+use crate::window_tiler;
+
+use theme::{
+    ToastItem, ToastKind, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIGO, BG_CARD, BG_CYAN_SOFT,
+    BG_EMERALD_SOFT, BG_INDIGO_SOFT, BG_PANEL, BG_SLATE_SOFT, BG_WINDOW, STROKE_SUBTLE, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
+
+const BG_POLL_INTERVAL: Duration = Duration::from_millis(2500);
+const CORE_TASK_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavView {
+    Profiles,
+    Proxies,
+    SyncTiler,
+    Cores,
+    Backup,
+    McpDiag,
+}
+
+impl NavView {
+    fn title_and_subtitle(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Profiles => (
+                "Quản lý Profiles",
+                "Dual-Engine Camoucat (Firefox) & fingerprint-chromium · Local Proxy Relay",
+            ),
+            Self::Proxies => (
+                "Quản lý Proxies & GeoIP Checker",
+                "HTTP / HTTPS / SOCKS5 có xác thực tự động qua Local Proxy Relay",
+            ),
+            Self::SyncTiler => (
+                "Sync & Xếp lưới GPM",
+                "Tự sắp xếp cửa sổ đa màn hình & Đồng bộ thao tác Master -> Slaves kèm Random Jitter",
+            ),
+            Self::Cores => (
+                "Quản lý Browser Cores",
+                "Camoucat (Firefox) & fingerprint-chromium · SHA-256 & Smart UA Sync",
+            ),
+            Self::Backup => (
+                "Backup & Restore",
+                "SQLite VACUUM INTO · Bỏ qua Cache · AES-256-GCM (.cfbak) & Cross-OS Cookies",
+            ),
+            Self::McpDiag => (
+                "MCP, API & Diagnostics",
+                "Cấu hình Antigravity / Codex / Claude Code, Cài đặt hệ thống & Nhật ký chẩn đoán AI",
+            ),
+        }
+    }
+}
+
+pub enum GuiEvent {
+    ProfilesLoaded(Result<Vec<ProfileView>, String>),
+    ProxiesLoaded(Result<Vec<ProxyPublic>, String>),
+    CoresLoaded(Result<CoreStatusResponse, String>),
+    CoreChecked(Result<CoreStatusResponse, String>),
+    CoreInstallStarted(EngineType, Result<String, String>),
+    CoreTaskPolled(EngineType, Option<CoreTaskStatus>),
+    CoreActivated(EngineType, Result<(EngineType, String, usize), String>),
+    CoreRemoved(Result<(EngineType, String), String>),
+    MonitorsLoaded(Result<MonitorsResponse, String>),
+    SyncStatusLoaded(SyncStatus),
+    BackupsLoaded(Result<Vec<BackupInfo>, String>),
+    SettingsLoaded(Result<AppSettings, String>),
+    SettingsSaved(Result<AppSettings, String>),
+    DiagnosticsLoaded(Result<DiagnosticsResponse, String>),
+    ProfileSaved {
+        result: Result<ProfileView, String>,
+        launch_after: bool,
+        enable_debug: bool,
+    },
+    ProfileLaunched(String, Result<LaunchResult, String>),
+    ProfileStopped(String, Result<bool, String>),
+    ProfileCloned(String, Result<ProfileView, String>),
+    ProfileDeleted(String, Result<bool, String>),
+    BulkProfilesDone(Result<(ToastKind, String), String>),
+    CookiesExported(String, Result<Vec<CookieItem>, String>),
+    CookiesImported(String, Result<usize, String>),
+    ProxiesAdded(Result<String, String>),
+    ProxiesChecked(Result<usize, String>),
+    ProxyDeleted(Result<String, String>),
+    WindowsArranged(Result<ArrangeWindowsResult, String>),
+    SyncStarted(Result<SyncStatus, String>),
+    SyncStopped(Result<SyncStatus, String>),
+    SyncBroadcastDone(Result<String, String>),
+    BackupCreated(Result<BackupInfo, String>),
+    BackupRestored(Result<String, String>),
+    BackupDeleted(Result<String, String>),
+}
+
+pub struct CamoufoxApp {
+    pub(crate) state: Arc<AppState>,
+    pub(crate) rt: tokio::runtime::Handle,
+    pub(crate) port: u16,
+    pub(crate) tx: mpsc::Sender<GuiEvent>,
+    pub(crate) rx: mpsc::Receiver<GuiEvent>,
+    pub(crate) logo_texture: Option<TextureHandle>,
+    pub(crate) host_de: String,
+
+    pub(crate) active_view: NavView,
+    pub(crate) toasts: Vec<ToastItem>,
+    pub(crate) next_toast_id: u64,
+
+    // Cached backend domain data
+    pub(crate) profiles: Vec<ProfileView>,
+    pub(crate) proxies: Vec<ProxyPublic>,
+    pub(crate) cores: Option<CoreStatusResponse>,
+    pub(crate) monitors: Option<MonitorsResponse>,
+    pub(crate) sync_status: SyncStatus,
+    pub(crate) backups: Vec<BackupInfo>,
+    pub(crate) settings: AppSettings,
+    pub(crate) diagnostics: Option<DiagnosticsResponse>,
+
+    // Live polling & busy state
+    pub(crate) last_bg_poll: Instant,
+    pub(crate) last_task_poll: Instant,
+    pub(crate) bg_poll_inflight: bool,
+    pub(crate) busy_profiles: HashSet<String>,
+    pub(crate) cloning_profiles: HashSet<String>,
+    pub(crate) debug_prefs: HashMap<String, bool>,
+    pub(crate) adding_proxies: bool,
+    pub(crate) checking_proxies: bool,
+    pub(crate) checking_cores: bool,
+    pub(crate) starting_core_installs: HashSet<EngineType>,
+    pub(crate) activating_cores: HashSet<EngineType>,
+    pub(crate) sync_busy: bool,
+    pub(crate) tiling_busy: bool,
+    pub(crate) creating_backup: bool,
+    pub(crate) restoring_backup: bool,
+    pub(crate) pending_core_task_ids: HashMap<EngineType, String>,
+    pub(crate) active_core_tasks: HashMap<EngineType, CoreTaskStatus>,
+
+    // View states
+    pub(crate) profiles_ui: profiles::ProfilesViewState,
+    pub(crate) proxies_ui: proxies::ProxiesViewState,
+    pub(crate) sync_ui: sync_tiler::SyncTilerViewState,
+    pub(crate) cores_ui: cores::CoresViewState,
+    pub(crate) backup_ui: backup::BackupViewState,
+    pub(crate) mcp_ui: mcp_diag::McpDiagViewState,
+}
+
+impl CamoufoxApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        state: Arc<AppState>,
+        rt: tokio::runtime::Handle,
+        port: u16,
+        startup_warning: Option<String>,
+    ) -> Self {
+        theme::apply_dark_slate_theme(&cc.egui_ctx);
+
+        let logo_texture = match theme::load_sidebar_logo_rgba() {
+            Ok((rgba, w, h)) => {
+                let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                Some(
+                    cc.egui_ctx
+                        .load_texture("sidebar_brand_logo", image, TextureOptions::LINEAR),
+                )
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load sidebar brand logo texture");
+                None
+            }
+        };
+
+        let host_de = window_tiler::platform_tiler().desktop_environment();
+        let initial_settings = state.db.get_app_settings().unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+
+        let mut app = Self {
+            state,
+            rt,
+            port,
+            tx,
+            rx,
+            logo_texture,
+            host_de,
+            active_view: NavView::Profiles,
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            profiles: Vec::new(),
+            proxies: Vec::new(),
+            cores: None,
+            monitors: None,
+            sync_status: SyncStatus::default(),
+            backups: Vec::new(),
+            settings: initial_settings.clone(),
+            diagnostics: None,
+            last_bg_poll: Instant::now(),
+            last_task_poll: Instant::now(),
+            bg_poll_inflight: false,
+            busy_profiles: HashSet::new(),
+            cloning_profiles: HashSet::new(),
+            debug_prefs: HashMap::new(),
+            adding_proxies: false,
+            checking_proxies: false,
+            checking_cores: false,
+            starting_core_installs: HashSet::new(),
+            activating_cores: HashSet::new(),
+            sync_busy: false,
+            tiling_busy: false,
+            creating_backup: false,
+            restoring_backup: false,
+            pending_core_task_ids: HashMap::new(),
+            active_core_tasks: HashMap::new(),
+            profiles_ui: profiles::ProfilesViewState::default(),
+            proxies_ui: proxies::ProxiesViewState::default(),
+            sync_ui: sync_tiler::SyncTilerViewState::default(),
+            cores_ui: cores::CoresViewState::default(),
+            backup_ui: backup::BackupViewState::default(),
+            mcp_ui: mcp_diag::McpDiagViewState {
+                settings_draft: initial_settings,
+                ..Default::default()
+            },
+        };
+
+        if let Some(warning) = startup_warning {
+            app.push_toast(ToastKind::Warning, warning);
+        }
+
+        // Kick off initial non-blocking data loads
+        app.spawn_refresh_profiles(&cc.egui_ctx);
+        app.spawn_refresh_proxies(&cc.egui_ctx);
+        app.spawn_refresh_cores(&cc.egui_ctx);
+        app.spawn_refresh_sync_status(&cc.egui_ctx);
+        app.spawn_refresh_monitors(&cc.egui_ctx);
+
+        app
+    }
+
+    pub(crate) fn close_view_modals(&mut self) {
+        self.profiles_ui.editor = None;
+        self.profiles_ui.cookies_modal = None;
+        self.profiles_ui.bulk_assign_modal = None;
+        self.profiles_ui.delete_confirm = None;
+        self.proxies_ui.delete_confirm = None;
+        self.cores_ui.delete_confirm = None;
+        self.backup_ui.restore_modal = None;
+        self.backup_ui.delete_confirm_filename = None;
+    }
+
+    pub(crate) fn switch_view(&mut self, ctx: &egui::Context, view: NavView) {
+        if self.active_view != view {
+            self.close_view_modals();
+            self.active_view = view;
+            self.spawn_refresh_view(ctx, view);
+        }
+    }
+
+    pub(crate) fn push_toast(&mut self, kind: ToastKind, msg: impl Into<String>) {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        self.toasts.push(ToastItem::new(id, kind, msg));
+        if self.toasts.len() > 5 {
+            self.toasts.remove(0);
+        }
+    }
+
+    // ========================================================================
+    // Non-Blocking Async Data Loaders
+    // ========================================================================
+
+    pub(crate) fn spawn_refresh_view(&mut self, ctx: &egui::Context, view: NavView) {
+        match view {
+            NavView::Profiles => {
+                self.spawn_refresh_profiles(ctx);
+                self.spawn_refresh_proxies(ctx);
+                self.spawn_refresh_cores(ctx);
+            }
+            NavView::Proxies => {
+                self.spawn_refresh_proxies(ctx);
+            }
+            NavView::SyncTiler => {
+                self.spawn_refresh_profiles(ctx);
+                self.spawn_refresh_monitors(ctx);
+                self.spawn_refresh_sync_status(ctx);
+                self.spawn_refresh_settings(ctx);
+            }
+            NavView::Cores => {
+                self.spawn_refresh_cores(ctx);
+                self.spawn_refresh_settings(ctx);
+            }
+            NavView::Backup => {
+                self.spawn_refresh_backups(ctx);
+                self.spawn_refresh_profiles(ctx);
+            }
+            NavView::McpDiag => {
+                self.spawn_refresh_settings(ctx);
+                self.spawn_refresh_diagnostics(ctx);
+            }
+        }
+    }
+
+    pub(crate) fn spawn_refresh_profiles(&self, ctx: &egui::Context) {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = service::list_profile_views(&state, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(GuiEvent::ProfilesLoaded(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub(crate) fn spawn_refresh_proxies(&self, ctx: &egui::Context) {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let list = state
+                    .db
+                    .list_proxies()?
+                    .into_iter()
+                    .map(|p| p.to_public())
+                    .collect::<Vec<_>>();
+                Ok::<_, AppError>(list)
+            })
+            .await
+            .map_err(|e| format!("task join error: {e}"))
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx.send(GuiEvent::ProxiesLoaded(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub(crate) fn spawn_refresh_cores(&self, ctx: &egui::Context) {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || core_manager::get_core_status(&state))
+                .await
+                .map_err(|e| format!("task join error: {e}"))
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx.send(GuiEvent::CoresLoaded(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub(crate) fn spawn_refresh_monitors(&self, ctx: &egui::Context) {
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = window_tiler::list_monitors_response()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(GuiEvent::MonitorsLoaded(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub(crate) fn spawn_refresh_sync_status(&self, ctx: &egui::Context) {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let status = synchronizer::get_sync_status(&state).await;
+            let _ = tx.send(GuiEvent::SyncStatusLoaded(status));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub(crate) fn spawn_refresh_backups(&self, ctx: &egui::Context) {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = backup_svc::list_backups(&state)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(GuiEvent::BackupsLoaded(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub(crate) fn spawn_refresh_settings(&self, ctx: &egui::Context) {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || state.db.get_app_settings())
+                .await
+                .map_err(|e| format!("task join error: {e}"))
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx.send(GuiEvent::SettingsLoaded(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub(crate) fn spawn_save_settings(&self, ctx: &egui::Context, settings: AppSettings) {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                state.db.save_app_settings(&settings)?;
+                Ok::<_, AppError>(settings)
+            })
+            .await
+            .map_err(|e| format!("task join error: {e}"))
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx.send(GuiEvent::SettingsSaved(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub(crate) fn spawn_refresh_diagnostics(&self, ctx: &egui::Context) {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let res = service::build_diagnostics(&state)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(GuiEvent::DiagnosticsLoaded(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn spawn_poll_core_task(&self, ctx: &egui::Context, engine: EngineType, task_id: String) {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            let task = core_manager::get_core_task(&state, &task_id).await;
+            let _ = tx.send(GuiEvent::CoreTaskPolled(engine, task));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    // ========================================================================
+    // Event Drain & Background Polling
+    // ========================================================================
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                GuiEvent::ProfilesLoaded(Ok(list)) => {
+                    self.bg_poll_inflight = false;
+                    let valid_ids: HashSet<&str> =
+                        list.iter().map(|p| p.profile.id.as_str()).collect();
+                    self.profiles_ui
+                        .selected_ids
+                        .retain(|id| valid_ids.contains(id.as_str()));
+                    self.profiles = list;
+                }
+                GuiEvent::ProfilesLoaded(Err(err)) => {
+                    self.bg_poll_inflight = false;
+                    self.push_toast(ToastKind::Error, format!("Không tải được profiles: {err}"));
+                }
+
+                GuiEvent::ProxiesLoaded(Ok(list)) => {
+                    let valid_ids: HashSet<&str> = list.iter().map(|p| p.id.as_str()).collect();
+                    self.proxies_ui
+                        .selected_ids
+                        .retain(|id| valid_ids.contains(id.as_str()));
+                    self.proxies = list;
+                }
+                GuiEvent::ProxiesLoaded(Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Không tải được proxies: {err}"));
+                }
+
+                GuiEvent::CoresLoaded(Ok(status)) => {
+                    self.cores = Some(status);
+                }
+                GuiEvent::CoresLoaded(Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Không tải được cores: {err}"));
+                }
+
+                GuiEvent::CoreChecked(Ok(status)) => {
+                    self.checking_cores = false;
+                    let has_upd =
+                        status.camoucat.update_available || status.chromium.update_available;
+                    self.cores = Some(status);
+                    if has_upd {
+                        self.push_toast(
+                            ToastKind::Success,
+                            "Phát hiện phiên bản Browser Core mới trên GitHub!",
+                        );
+                    } else {
+                        self.push_toast(
+                            ToastKind::Info,
+                            "Tất cả Browser Cores đã ở phiên bản mới nhất.",
+                        );
+                    }
+                }
+                GuiEvent::CoreChecked(Err(err)) => {
+                    self.checking_cores = false;
+                    self.push_toast(
+                        ToastKind::Error,
+                        format!("Kiểm tra cập nhật thất bại: {err}"),
+                    );
+                }
+
+                GuiEvent::CoreInstallStarted(engine, Ok(task_id)) => {
+                    self.starting_core_installs.remove(&engine);
+                    self.pending_core_task_ids.insert(engine, task_id.clone());
+                    self.push_toast(
+                        ToastKind::Info,
+                        format!("Đã bắt đầu tải/cài đặt nhân {engine}..."),
+                    );
+                    self.spawn_poll_core_task(ctx, engine, task_id);
+                }
+                GuiEvent::CoreInstallStarted(engine, Err(err)) => {
+                    self.starting_core_installs.remove(&engine);
+                    self.push_toast(
+                        ToastKind::Error,
+                        format!("Không thể cài nhân {engine}: {err}"),
+                    );
+                }
+
+                GuiEvent::CoreTaskPolled(engine, Some(task)) => {
+                    let finished =
+                        matches!(task.state, CoreTaskState::Completed | CoreTaskState::Failed);
+                    let state = task.state;
+                    let ver = task.version.clone();
+                    let err_msg = task.error.clone();
+                    self.active_core_tasks.insert(engine, task);
+                    if finished {
+                        self.pending_core_task_ids.remove(&engine);
+                        self.spawn_refresh_cores(ctx);
+                        self.spawn_refresh_profiles(ctx);
+                        if state == CoreTaskState::Completed {
+                            self.push_toast(
+                                ToastKind::Success,
+                                format!("Đã cài đặt hoàn tất {engine} {ver}!"),
+                            );
+                        } else {
+                            self.push_toast(
+                                ToastKind::Error,
+                                format!(
+                                    "Cài đặt {engine} thất bại: {}",
+                                    err_msg.unwrap_or_else(|| "Lỗi không xác định".to_string())
+                                ),
+                            );
+                        }
+                    }
+                }
+                GuiEvent::CoreTaskPolled(engine, None) => {
+                    self.pending_core_task_ids.remove(&engine);
+                }
+
+                GuiEvent::CoreActivated(engine, Ok((eng, ver, upgraded))) => {
+                    self.activating_cores.remove(&engine);
+                    self.push_toast(
+                        ToastKind::Success,
+                        format!(
+                            "Đã kích hoạt {eng} {ver} (Smart UA Sync: {upgraded} profile Auto)."
+                        ),
+                    );
+                    self.spawn_refresh_cores(ctx);
+                    self.spawn_refresh_profiles(ctx);
+                }
+                GuiEvent::CoreActivated(engine, Err(err)) => {
+                    self.activating_cores.remove(&engine);
+                    self.push_toast(ToastKind::Error, format!("Không thể kích hoạt core: {err}"));
+                }
+
+                GuiEvent::CoreRemoved(Ok((engine, ver))) => {
+                    self.push_toast(ToastKind::Info, format!("Đã xóa core {engine} {ver}."));
+                    self.spawn_refresh_cores(ctx);
+                }
+                GuiEvent::CoreRemoved(Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Không thể xóa core: {err}"));
+                }
+
+                GuiEvent::MonitorsLoaded(Ok(mon)) => {
+                    self.host_de = mon.desktop_env.clone();
+                    self.monitors = Some(mon);
+                }
+                GuiEvent::MonitorsLoaded(Err(err)) => {
+                    self.push_toast(ToastKind::Warning, format!("Lỗi quét màn hình: {err}"));
+                }
+
+                GuiEvent::SyncStatusLoaded(status) => {
+                    self.sync_status = status;
+                }
+
+                GuiEvent::BackupsLoaded(Ok(list)) => {
+                    self.backups = list;
+                }
+                GuiEvent::BackupsLoaded(Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Không tải được backups: {err}"));
+                }
+
+                GuiEvent::SettingsLoaded(Ok(s)) => {
+                    self.settings = s.clone();
+                    if !self.mcp_ui.settings_dirty {
+                        self.mcp_ui.settings_draft = s.clone();
+                    }
+                    self.sync_ui.apply_settings_defaults(&s);
+                }
+                GuiEvent::SettingsLoaded(Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Không tải được cài đặt: {err}"));
+                }
+
+                GuiEvent::SettingsSaved(Ok(s)) => {
+                    self.settings = s.clone();
+                    self.mcp_ui.settings_draft = s.clone();
+                    self.mcp_ui.settings_dirty = false;
+                    self.sync_ui.apply_settings_defaults(&s);
+                    self.push_toast(ToastKind::Success, "Đã lưu cài đặt hệ thống.");
+                }
+                GuiEvent::SettingsSaved(Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Lưu cài đặt thất bại: {err}"));
+                }
+
+                GuiEvent::DiagnosticsLoaded(Ok(diag)) => {
+                    self.host_de = diag.desktop_env.clone();
+                    self.diagnostics = Some(diag);
+                }
+                GuiEvent::DiagnosticsLoaded(Err(err)) => {
+                    self.push_toast(
+                        ToastKind::Error,
+                        format!("Không tải được diagnostics: {err}"),
+                    );
+                }
+
+                GuiEvent::ProfileSaved {
+                    result,
+                    launch_after,
+                    enable_debug,
+                } => match result {
+                    Ok(view) => {
+                        let id = view.profile.id.clone();
+                        let name = view.profile.name.clone();
+                        if enable_debug {
+                            self.debug_prefs.insert(id.clone(), true);
+                        } else {
+                            self.debug_prefs.remove(&id);
+                        }
+                        self.profiles_ui.editor = None;
+                        self.push_toast(ToastKind::Success, format!("Đã lưu profile \"{name}\"."));
+                        self.spawn_refresh_profiles(ctx);
+                        if launch_after {
+                            self.spawn_launch_profile(ctx, id, enable_debug);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(editor) = self.profiles_ui.editor.as_mut() {
+                            editor.saving = false;
+                            editor.error = Some(err.clone());
+                        }
+                        self.push_toast(ToastKind::Error, format!("Lưu profile thất bại: {err}"));
+                    }
+                },
+
+                GuiEvent::ProfileLaunched(id, Ok(res)) => {
+                    self.busy_profiles.remove(&id);
+                    let dbg = res
+                        .debug_port
+                        .map(|p| format!(" (Debug :{p})"))
+                        .unwrap_or_default();
+                    self.push_toast(
+                        ToastKind::Success,
+                        format!("Đã mở profile (PID {}){dbg}", res.pid),
+                    );
+                    self.spawn_refresh_profiles(ctx);
+                }
+                GuiEvent::ProfileLaunched(id, Err(err)) => {
+                    self.busy_profiles.remove(&id);
+                    self.push_toast(ToastKind::Error, format!("Lỗi mở profile: {err}"));
+                }
+
+                GuiEvent::ProfileStopped(id, Ok(_)) => {
+                    self.busy_profiles.remove(&id);
+                    self.push_toast(ToastKind::Info, "Đã đóng trình duyệt.");
+                    self.spawn_refresh_profiles(ctx);
+                }
+                GuiEvent::ProfileStopped(id, Err(err)) => {
+                    self.busy_profiles.remove(&id);
+                    self.push_toast(ToastKind::Error, format!("Lỗi đóng profile: {err}"));
+                }
+
+                GuiEvent::ProfileCloned(src_id, Ok(view)) => {
+                    self.cloning_profiles.remove(&src_id);
+                    self.push_toast(
+                        ToastKind::Success,
+                        format!("Đã nhân bản thành \"{}\".", view.profile.name),
+                    );
+                    self.spawn_refresh_profiles(ctx);
+                }
+                GuiEvent::ProfileCloned(src_id, Err(err)) => {
+                    self.cloning_profiles.remove(&src_id);
+                    self.push_toast(ToastKind::Error, format!("Lỗi nhân bản: {err}"));
+                }
+
+                GuiEvent::ProfileDeleted(id, Ok(_)) => {
+                    self.profiles_ui.selected_ids.remove(&id);
+                    self.push_toast(ToastKind::Success, "Đã xóa profile.");
+                    self.spawn_refresh_profiles(ctx);
+                }
+                GuiEvent::ProfileDeleted(_, Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Lỗi xóa profile: {err}"));
+                }
+
+                GuiEvent::BulkProfilesDone(Ok((kind, msg))) => {
+                    self.profiles_ui.selected_ids.clear();
+                    self.push_toast(kind, msg);
+                    self.spawn_refresh_profiles(ctx);
+                }
+                GuiEvent::BulkProfilesDone(Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Thao tác hàng loạt lỗi: {err}"));
+                    self.spawn_refresh_profiles(ctx);
+                }
+
+                GuiEvent::CookiesExported(profile_id, Ok(cookies)) => {
+                    if let Some(modal) = self.profiles_ui.cookies_modal.as_mut() {
+                        if modal.profile_id == profile_id {
+                            modal.loading = false;
+                            modal.cookie_count = cookies.len();
+                            modal.json_text = serde_json::to_string_pretty(&cookies)
+                                .unwrap_or_else(|_| "[]".to_string());
+                        }
+                    }
+                }
+                GuiEvent::CookiesExported(profile_id, Err(err)) => {
+                    if let Some(modal) = self.profiles_ui.cookies_modal.as_mut() {
+                        if modal.profile_id == profile_id {
+                            modal.loading = false;
+                            modal.error = Some(err.clone());
+                        }
+                    }
+                    self.push_toast(ToastKind::Error, format!("Xuất cookies lỗi: {err}"));
+                }
+
+                GuiEvent::CookiesImported(profile_id, Ok(count)) => {
+                    if let Some(modal) = self.profiles_ui.cookies_modal.as_mut() {
+                        if modal.profile_id == profile_id {
+                            modal.importing = false;
+                            modal.cookie_count = count;
+                            modal.error = None;
+                        }
+                    }
+                    self.push_toast(
+                        ToastKind::Success,
+                        format!("Đã nhập {count} cookies vào profile."),
+                    );
+                }
+                GuiEvent::CookiesImported(profile_id, Err(err)) => {
+                    if let Some(modal) = self.profiles_ui.cookies_modal.as_mut() {
+                        if modal.profile_id == profile_id {
+                            modal.importing = false;
+                            modal.error = Some(err.clone());
+                        }
+                    }
+                    self.push_toast(ToastKind::Error, format!("Import cookies lỗi: {err}"));
+                }
+
+                GuiEvent::ProxiesAdded(Ok(msg)) => {
+                    self.adding_proxies = false;
+                    self.proxies_ui.raw_input.clear();
+                    self.push_toast(ToastKind::Success, msg);
+                    self.spawn_refresh_proxies(ctx);
+                }
+                GuiEvent::ProxiesAdded(Err(err)) => {
+                    self.adding_proxies = false;
+                    self.push_toast(ToastKind::Error, format!("Thêm proxy lỗi: {err}"));
+                }
+
+                GuiEvent::ProxiesChecked(Ok(count)) => {
+                    self.checking_proxies = false;
+                    self.push_toast(
+                        ToastKind::Success,
+                        format!("Đã kiểm tra xong {count} proxy."),
+                    );
+                    self.spawn_refresh_proxies(ctx);
+                    self.spawn_refresh_profiles(ctx);
+                }
+                GuiEvent::ProxiesChecked(Err(err)) => {
+                    self.checking_proxies = false;
+                    self.push_toast(ToastKind::Error, format!("Kiểm tra proxy lỗi: {err}"));
+                }
+
+                GuiEvent::ProxyDeleted(Ok(id)) => {
+                    self.proxies_ui.selected_ids.remove(&id);
+                    self.push_toast(ToastKind::Info, "Đã xóa proxy.");
+                    self.spawn_refresh_proxies(ctx);
+                    self.spawn_refresh_profiles(ctx);
+                }
+                GuiEvent::ProxyDeleted(Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Xóa proxy lỗi: {err}"));
+                }
+
+                GuiEvent::WindowsArranged(Ok(res)) => {
+                    self.tiling_busy = false;
+                    if let Some(warn) = res.warning {
+                        self.push_toast(ToastKind::Warning, warn);
+                    } else {
+                        self.push_toast(
+                            ToastKind::Success,
+                            format!(
+                                "Đã xếp lưới {} cửa sổ (thất bại: {}).",
+                                res.arranged.len(),
+                                res.failed.len()
+                            ),
+                        );
+                    }
+                }
+                GuiEvent::WindowsArranged(Err(err)) => {
+                    self.tiling_busy = false;
+                    self.push_toast(ToastKind::Error, format!("Xếp lưới lỗi: {err}"));
+                }
+
+                GuiEvent::SyncStarted(Ok(status)) => {
+                    self.sync_busy = false;
+                    self.sync_status = status;
+                    self.push_toast(
+                        ToastKind::Success,
+                        "Đã bắt đầu đồng bộ thao tác Master -> Slaves!",
+                    );
+                }
+                GuiEvent::SyncStarted(Err(err)) => {
+                    self.sync_busy = false;
+                    self.push_toast(ToastKind::Error, format!("Không thể bắt đầu Sync: {err}"));
+                }
+
+                GuiEvent::SyncStopped(Ok(status)) => {
+                    self.sync_busy = false;
+                    self.sync_status = status;
+                    self.push_toast(ToastKind::Info, "Đã dừng đồng bộ thao tác.");
+                }
+                GuiEvent::SyncStopped(Err(err)) => {
+                    self.sync_busy = false;
+                    self.push_toast(ToastKind::Error, format!("Lỗi dừng Sync: {err}"));
+                }
+
+                GuiEvent::SyncBroadcastDone(Ok(msg)) => {
+                    self.push_toast(ToastKind::Success, msg);
+                }
+                GuiEvent::SyncBroadcastDone(Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Broadcast lỗi: {err}"));
+                }
+
+                GuiEvent::BackupCreated(Ok(info)) => {
+                    self.creating_backup = false;
+                    self.backup_ui.password.clear();
+                    self.backup_ui.notes.clear();
+                    self.push_toast(
+                        ToastKind::Success,
+                        format!(
+                            "Đã tạo backup {} ({})",
+                            info.filename,
+                            theme::format_bytes(info.size_bytes)
+                        ),
+                    );
+                    self.spawn_refresh_backups(ctx);
+                }
+                GuiEvent::BackupCreated(Err(err)) => {
+                    self.creating_backup = false;
+                    self.push_toast(ToastKind::Error, format!("Tạo backup thất bại: {err}"));
+                }
+
+                GuiEvent::BackupRestored(Ok(msg)) => {
+                    self.restoring_backup = false;
+                    self.backup_ui.restore_modal = None;
+                    self.push_toast(ToastKind::Success, msg);
+                    self.spawn_refresh_profiles(ctx);
+                    self.spawn_refresh_proxies(ctx);
+                    self.spawn_refresh_settings(ctx);
+                }
+                GuiEvent::BackupRestored(Err(err)) => {
+                    self.restoring_backup = false;
+                    if let Some(modal) = self.backup_ui.restore_modal.as_mut() {
+                        modal.error = Some(err.clone());
+                    }
+                    self.push_toast(ToastKind::Error, format!("Khôi phục thất bại: {err}"));
+                }
+
+                GuiEvent::BackupDeleted(Ok(msg)) => {
+                    self.push_toast(ToastKind::Info, msg);
+                    self.spawn_refresh_backups(ctx);
+                }
+                GuiEvent::BackupDeleted(Err(err)) => {
+                    self.push_toast(ToastKind::Error, format!("Xóa backup lỗi: {err}"));
+                }
+            }
+        }
+    }
+
+    fn tick_background_polling(&mut self, ctx: &egui::Context) {
+        let has_core_tasks = !self.pending_core_task_ids.is_empty();
+
+        // Poll core download/install progress every 500ms while active
+        if has_core_tasks && self.last_task_poll.elapsed() >= CORE_TASK_POLL_INTERVAL {
+            self.last_task_poll = Instant::now();
+            let pending: Vec<(EngineType, String)> = self
+                .pending_core_task_ids
+                .iter()
+                .map(|(&e, id)| (e, id.clone()))
+                .collect();
+            for (engine, task_id) in pending {
+                self.spawn_poll_core_task(ctx, engine, task_id);
+            }
+        }
+
+        // Light background status refresh every ~2.5s
+        if !self.bg_poll_inflight && self.last_bg_poll.elapsed() >= BG_POLL_INTERVAL {
+            self.last_bg_poll = Instant::now();
+            self.bg_poll_inflight = true;
+            self.spawn_refresh_profiles(ctx);
+            if self.sync_status.active || self.active_view == NavView::SyncTiler {
+                self.spawn_refresh_sync_status(ctx);
+            }
+        }
+
+        // Schedule repaint without spinning CPU
+        if has_core_tasks || !self.toasts.is_empty() || self.sync_status.active {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else {
+            ctx.request_repaint_after(BG_POLL_INTERVAL);
+        }
+    }
+
+    // ========================================================================
+    // Sidebar & Topbar Rendering
+    // ========================================================================
+
+    fn render_sidebar(&mut self, ctx: &egui::Context) {
+        let running_count = self.profiles.iter().filter(|p| p.running).count();
+        let total_profiles = self.profiles.len();
+        let total_proxies = self.proxies.len();
+        let sync_active = self.sync_status.active;
+        let has_core_update = self
+            .cores
+            .as_ref()
+            .is_some_and(|c| c.camoucat.update_available || c.chromium.update_available);
+
+        egui::SidePanel::left("camoufox_sidebar")
+            .exact_width(210.0)
+            .resizable(false)
+            .frame(
+                Frame::NONE
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
+                    .inner_margin(Margin::same(10)),
+            )
+            .show(ctx, |ui| {
+                // Brand Header
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if let Some(tex) = &self.logo_texture {
+                        ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(Vec2::splat(36.0))
+                                .corner_radius(CornerRadius::same(9)),
+                        );
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(theme::bold_text("Camoufox Manager", 14.5, TEXT_PRIMARY));
+                        ui.label(
+                            RichText::new("Dual-Engine · Rust Native")
+                                .size(11.0)
+                                .color(ACCENT_CYAN),
+                        );
+                    });
+                });
+
+                ui.add_space(14.0);
+                theme::section_divider(ui);
+
+                // Navigation Buttons
+                let nav_items: &[(NavView, &str)] = &[
+                    (NavView::Profiles, "Profiles"),
+                    (NavView::Proxies, "Proxies"),
+                    (NavView::SyncTiler, "Sync & Tiler"),
+                    (NavView::Cores, "Browser Cores"),
+                    (NavView::Backup, "Backup & Restore"),
+                    (NavView::McpDiag, "MCP, API & Diagnostics"),
+                ];
+
+                ui.spacing_mut().item_spacing.y = 5.0;
+                for &(view, label) in nav_items {
+                    let is_active = self.active_view == view;
+                    let fill = if is_active {
+                        BG_INDIGO_SOFT
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let stroke = if is_active {
+                        Stroke::new(1.0_f32, ACCENT_INDIGO.linear_multiply(0.6))
+                    } else {
+                        Stroke::NONE
+                    };
+                    let text_col = if is_active {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    };
+
+                    let row_resp = Frame::NONE
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(theme::bold_text(label, 12.8, text_col));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| match view {
+                                        NavView::Profiles => {
+                                            theme::pill_badge(
+                                                ui,
+                                                &format!("{running_count}/{total_profiles}"),
+                                                if running_count > 0 {
+                                                    ACCENT_EMERALD
+                                                } else {
+                                                    TEXT_SECONDARY
+                                                },
+                                                if running_count > 0 {
+                                                    BG_EMERALD_SOFT
+                                                } else {
+                                                    BG_SLATE_SOFT
+                                                },
+                                            );
+                                        }
+                                        NavView::Proxies => {
+                                            theme::pill_badge(
+                                                ui,
+                                                &total_proxies.to_string(),
+                                                TEXT_SECONDARY,
+                                                BG_SLATE_SOFT,
+                                            );
+                                        }
+                                        NavView::SyncTiler => {
+                                            if sync_active {
+                                                theme::pill_badge(
+                                                    ui,
+                                                    "Active",
+                                                    ACCENT_EMERALD,
+                                                    BG_EMERALD_SOFT,
+                                                );
+                                            } else {
+                                                theme::pill_badge(
+                                                    ui,
+                                                    "Idle",
+                                                    TEXT_MUTED,
+                                                    BG_SLATE_SOFT,
+                                                );
+                                            }
+                                        }
+                                        NavView::Cores if has_core_update => {
+                                            theme::pill_badge(ui, "New", ACCENT_CYAN, BG_CYAN_SOFT);
+                                        }
+                                        _ => {}
+                                    },
+                                );
+                            });
+                        })
+                        .response;
+
+                    let interact = row_resp.interact(egui::Sense::click());
+                    if interact.hovered() && !is_active {
+                        ui.painter().rect_stroke(
+                            row_resp.rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0_f32, STROKE_SUBTLE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if interact.clicked() && self.active_view != view {
+                        self.switch_view(ctx, view);
+                    }
+                }
+
+                // Bottom Footer Card
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    Frame::NONE
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.horizontal(|ui| {
+                                    let (dot_r, _) = ui.allocate_exact_size(
+                                        Vec2::splat(8.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter()
+                                        .circle_filled(dot_r.center(), 3.6, ACCENT_EMERALD);
+                                    ui.label(theme::bold_text(
+                                        format!("Local API :{}", self.port),
+                                        12.0,
+                                        TEXT_PRIMARY,
+                                    ));
+                                });
+
+                                ui.label(theme::mono_text(
+                                    format!("{} · {}", std::env::consts::OS, self.host_de),
+                                    11.0,
+                                    TEXT_MUTED,
+                                ));
+
+                                ui.add_space(2.0);
+                                let web_url = format!("http://127.0.0.1:{}", self.port);
+                                if ui
+                                    .add_sized(
+                                        Vec2::new(ui.available_width(), 28.0),
+                                        egui::Button::new(theme::bold_text(
+                                            "Mở Web UI",
+                                            12.0,
+                                            ACCENT_CYAN,
+                                        ))
+                                        .fill(BG_CYAN_SOFT)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            ACCENT_CYAN.linear_multiply(0.4),
+                                        ))
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .on_hover_text(&web_url)
+                                    .clicked()
+                                {
+                                    ctx.open_url(egui::OpenUrl::new_tab(web_url));
+                                }
+                            });
+                        });
+                });
+            });
+    }
+
+    fn render_topbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let (title, subtitle) = self.active_view.title_and_subtitle();
+        let running_count = self.profiles.iter().filter(|p| p.running).count();
+        let total_profiles = self.profiles.len();
+        let live_proxies = self
+            .proxies
+            .iter()
+            .filter(|px| px.status == ProxyStatus::Live)
+            .count();
+
+        // Row 1: Title/Subtitle (left) + primary action buttons (right)
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(theme::bold_text(title, 19.0, TEXT_PRIMARY));
+                ui.label(theme::muted_text(subtitle, 11.5));
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                if self.active_view == NavView::Profiles
+                    && theme::primary_button(ui, "+ Tạo Profile").clicked()
+                {
+                    self.open_create_profile_modal();
+                }
+
+                if theme::secondary_button(ui, "Làm mới").clicked() {
+                    let view = self.active_view;
+                    self.spawn_refresh_view(ctx, view);
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // Row 2: Left-to-right stat chips (never overlaps subtitle or reverses RTL)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+            theme::stat_chip(ui, "Đang chạy:", &running_count.to_string(), ACCENT_EMERALD);
+            theme::stat_chip(
+                ui,
+                "Tổng Profiles:",
+                &total_profiles.to_string(),
+                ACCENT_CYAN,
+            );
+            theme::stat_chip(ui, "Proxy Live:", &live_proxies.to_string(), ACCENT_INDIGO);
+        });
+
+        ui.add_space(4.0);
+        theme::section_divider(ui);
+    }
+}
+
+impl eframe::App for CamoufoxApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events(ctx);
+        self.tick_background_polling(ctx);
+
+        self.render_sidebar(ctx);
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::NONE
+                    .fill(BG_WINDOW)
+                    .inner_margin(Margin::symmetric(12, 10)),
+            )
+            .show(ctx, |ui| {
+                self.render_topbar(ctx, ui);
+
+                match self.active_view {
+                    NavView::Profiles => self.render_profiles_view(ctx, ui),
+                    NavView::Proxies => self.render_proxies_view(ctx, ui),
+                    NavView::SyncTiler => self.render_sync_tiler_view(ctx, ui),
+                    NavView::Cores => self.render_cores_view(ctx, ui),
+                    NavView::Backup => self.render_backup_view(ctx, ui),
+                    NavView::McpDiag => self.render_mcp_diag_view(ctx, ui),
+                }
+            });
+
+        theme::render_toasts(ctx, &mut self.toasts);
+    }
+}
+
+/// Launch the Native Desktop GUI (`eframe` / `egui`) on the **main OS thread**
+/// while the Axum Local API + HTTP MCP server runs concurrently on `rt_handle`.
+pub fn launch_desktop_gui(
+    state: Arc<AppState>,
+    rt_handle: tokio::runtime::Handle,
+    port: u16,
+) -> AppResult<()> {
+    launch_desktop_gui_with_warning(state, rt_handle, port, None)
+}
+
+/// Launch the Native Desktop GUI with an optional startup warning toast (e.g. automatic port fallback).
+pub fn launch_desktop_gui_with_warning(
+    state: Arc<AppState>,
+    rt_handle: tokio::runtime::Handle,
+    port: u16,
+    startup_warning: Option<String>,
+) -> AppResult<()> {
+    let icon = theme::load_window_icon()?;
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_icon(Arc::new(icon))
+        .with_app_id("camoufox-manager")
+        .with_title("Camoufox Manager — Dual-Engine Antidetect")
+        .with_inner_size([1340.0, 720.0])
+        .with_min_inner_size([1000.0, 620.0]);
+
+    // Avoid Mesa EGL eglSwapBuffers VSync deadlock on Linux Wayland compositors (e.g., KDE KWin);
+    // Wayland compositors pace presentation natively and `request_repaint_after` keeps idle CPU ~0%.
+    let disable_wayland_vsync =
+        cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+
+    let options = eframe::NativeOptions {
+        viewport,
+        vsync: !disable_wayland_vsync,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Camoufox Manager — Dual-Engine Antidetect",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(CamoufoxApp::new(
+                cc,
+                state,
+                rt_handle,
+                port,
+                startup_warning,
+            )))
+        }),
+    )
+    .map_err(|err| AppError::Internal(format!("desktop GUI terminated with error: {err}")))
+}

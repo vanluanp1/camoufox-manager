@@ -1,0 +1,78 @@
+[package]
+name = "camoufox-manager"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform Dual-Engine Antidetect Profile Manager (Camoucat Firefox + fingerprint-chromium) with Local Proxy Relay, Window Tiler, Action Synchronizer, Backup/Restore, and MCP Server"
+license = "MIT"
+
+[dependencies]
+# Web server & embedded UI
+axum = { version = "0.8", features = ["ws", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+rust-embed = "8"
+mime_guess = "2"
+
+# Database & serialization
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# HTTP client (pure-Rust TLS), streaming & WebSocket (CDP / WebDriver BiDi)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks", "stream"] }
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+async-trait = "0.1"
+
+# Structured logging (stderr + rolling JSON file)
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+tracing-appender = "0.2"
+
+# Error handling, CLI & utilities
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+base64 = "0.22"
+url = "2"
+clap = { version = "4", features = ["derive"] }
+directories = "5"
+regex = "1"
+
+# Archives, crypto & GeoIP
+sha2 = "0.10"
+hex = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
+xz2 = "0.1"
+aes-gcm = "0.10"
+argon2 = "0.5"
+walkdir = "2"
+maxminddb = "0.24"
+
+# Native desktop GUI (egui / eframe) & icon decoding
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+print_stdout = "deny"

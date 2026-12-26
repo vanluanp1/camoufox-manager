@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Camoufox Manager
+GenericName=Antidetect Browser Profile Manager
+Comment=Cross-platform Dual-Engine Antidetect Profile Manager (Camoucat + fingerprint-chromium)
+Exec=__EXEC_PATH__
+TryExec=__EXEC_PATH__
+Path=__WORK_DIR__
+Icon=camoufox-manager
+StartupWMClass=camoufox-manager
+Terminal=false
+Categories=Network;WebBrowser;Utility;
+Keywords=camoufox;camoucat;chromium;browser;antidetect;profile;proxy;
