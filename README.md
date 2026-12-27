@@ -1,82 +1,191 @@
 <p align="center">
-  <img src="assets/icon-256.png" alt="Camoufox Manager Icon" width="112" height="112" />
+  <img src="assets/icon-256.png" alt="Camoufox Manager" width="112" height="112" />
 </p>
 
 <h1 align="center">Camoufox Manager</h1>
 
 <p align="center">
-  <strong>Trình quản lý Profile Antidetect Dual-Engine bằng Rust thuần — 1 file chạy duy nhất cho Windows &amp; Linux.</strong><br/>
-  <em>Pure-Rust Single-Binary Dual-Engine Antidetect Profile Manager for Windows &amp; Linux.</em>
+  <strong>Pure-Rust, Single-Binary, Dual-Engine Isolated Browser Profile Manager &amp; AI Automation Control Plane for Windows &amp; Linux.</strong>
 </p>
 
 <p align="center">
-  <img alt="Language: Rust" src="https://img.shields.io/badge/Rust-Pure%20Single%20Binary-orange?logo=rust" />
-  <img alt="Platforms: Windows & Linux" src="https://img.shields.io/badge/Platforms-Windows%2010%2F11%20%7C%20Linux-blue" />
-  <img alt="Engines: Camoucat & fingerprint-chromium" src="https://img.shields.io/badge/Engines-Camoucat%20(Firefox)%20%2B%20Chromium-6366f1" />
-  <img alt="MCP Ready" src="https://img.shields.io/badge/AI%20MCP-Stdio%20%2B%20Streamable%20HTTP-10b981" />
-  <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-slate" />
+  <a href="https://github.com/vanluanp1/camoufox-manager/actions/workflows/release.yml">
+    <img alt="CI & Release" src="https://github.com/vanluanp1/camoufox-manager/actions/workflows/release.yml/badge.svg" />
+  </a>
+  <img alt="Language: Rust" src="https://img.shields.io/badge/Rust-2021%20Single%20Binary-orange?logo=rust" />
+  <img alt="Platforms: Windows & Linux" src="https://img.shields.io/badge/Platforms-Windows%2010%2F11%20%7C%20Linux-2563eb" />
+  <img alt="Engines: Camoucat & Chromium" src="https://img.shields.io/badge/Engines-Camoucat%20(Firefox)%20%2B%20Chromium-6366f1" />
+  <img alt="MCP: Stdio + Streamable HTTP" src="https://img.shields.io/badge/MCP%20Server-Stdio%20%2B%20HTTP%20(18%20Tools)-10b981" />
+  <a href="LICENSE">
+    <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-slate" />
+  </a>
+</p>
+
+<p align="center">
+  <strong>English</strong> · <a href="docs/README.vi.md">Tiếng Việt</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="docs/PROTOCOL_NOTES.md">Protocol Reference</a> · <a href="docs/TROUBLESHOOTING.md">Troubleshooting</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
 
-## Mục lục / Table of Contents
+## Overview
 
-1. [Tổng quan & Tính năng nổi bật](#1-tổng-quan--tính-năng-nổi-bật--overview--key-features)
-2. [Cài đặt & Khởi chạy nhanh (Windows & Linux)](#2-cài-đặt--khởi-chạy-nhanh--installation--quick-start)
-3. [Hướng dẫn sử dụng ứng dụng (6 phân hệ chính)](#3-hướng-dẫn-sử-dụng-ứng-dụng--user-guide)
-   * [3.1. Quản lý Profiles](#31-quản-lý-profiles)
-   * [3.2. Quản lý Proxies & Local Proxy Relay](#32-quản-lý-proxies--local-proxy-relay)
-   * [3.3. Sync & Xếp lưới cửa sổ (Window Tiler & Action Synchronizer)](#33-sync--xếp-lưới-cửa-sổ-window-tiler--action-synchronizer)
-   * [3.4. Quản lý Browser Cores & Smart UA Sync](#34-quản-lý-browser-cores--smart-ua-sync)
-   * [3.5. Backup, Restore & Chuyển máy (Linux ↔ Windows)](#35-backup-restore--chuyển-máy-linux--windows)
-   * [3.6. MCP, REST API & Chẩn đoán hệ thống](#36-mcp-rest-api--chẩn-đoán-hệ-thống)
-4. [Tùy chọn dòng lệnh (CLI) & Biến môi trường](#4-tùy-chọn-dòng-lệnh-cli--biến-môi-trường)
-5. [Cấu trúc thư mục dữ liệu Portable (`data/`) & Bảo mật](#5-cấu-trúc-thư-mục-dữ-liệu-portable-data--bảo-mật)
-6. [Xử lý sự cố nhanh](#6-xử-lý-sự-cố-nhanh--quick-troubleshooting)
-7. [Tài liệu kỹ thuật & Phát triển](#7-tài-liệu-kỹ-thuật--phát-triển--developer-docs)
+**Camoufox Manager** is a self-contained, zero-runtime-dependency desktop application and local control plane written entirely in **Rust** (no Electron, no Python, no Node.js). From a single portable executable, it orchestrates isolated browser environments across **two engines** — **Camoucat** (Firefox/Camoufox-based) and **`adryfish/fingerprint-chromium`** (Chromium-based) — while providing:
+
+* A **Native Desktop GUI** (`eframe`/`egui`, Dark Slate UI, embedded Vietnamese/Latin Noto Sans typography) plus a **zero-NPM embedded Web Dashboard** (`rust-embed`) and **Local REST API** on `127.0.0.1`.
+* A **per-profile Tokio Local Proxy Relay** that handles authenticated HTTP `CONNECT` and SOCKS5 (`RFC 1929`) upstreams with live hot-swap, zero credentials in process arguments or browser prefs, and DNS/WebRTC leak prevention.
+* **Cross-platform Process Supervision, Multi-Monitor Window Tiling & Opt-In Action Synchronization** (Win32 Job Objects + `WM_CLOSE` graceful teardown on Windows; process groups + Hyprland / KDE Plasma / Sway / X11 tiling on Linux).
+* **Cryptographically Authenticated Cross-OS Backups** (SQLite `VACUUM INTO`, 70–90% cache pruning, `Argon2id + AES-256-GCM` `.cfbak` archives, and decrypted `cookies/<profile_id>.json` bundles for Linux ↔ Windows migration).
+* A **dual-transport Model Context Protocol (MCP) Server** (`--mcp` Stdio and `/mcp` Streamable HTTP) exposing **18 structured tools** plus redacted self-diagnostics for AI agents (**Antigravity, Claude Code, Codex**).
+
+### Designed For
+
+* **Multi-Environment QA & Geo-Testing:** Test regional storefronts, localized apps, and multi-tenant SaaS sessions simultaneously with deterministic OS/locale/timezone profiles and GeoIP-aligned proxies.
+* **Isolated Multi-Account Operations:** Maintain strictly separated cookie jars, storage directories, hardware profiles, and authenticated proxies with zero browser extensions required.
+* **AI-Agent Browser Orchestration:** Give local coding and operations agents structured, audited control over profile lifecycle, window layouts, proxy pools, backups, and diagnostics over MCP.
+* **Portable Cross-OS Teams:** Move profiles seamlessly between Linux workstations and Windows desktops without losing Chromium sessions to OS-bound cookie encryption (DPAPI vs. Keyring).
 
 ---
 
-## 1. Tổng quan & Tính năng nổi bật / Overview & Key Features
+## Table of Contents
 
-**Camoufox Manager** được viết 100% bằng **Rust** (không cần Python, không cần Node.js, không dùng Electron/WebView2). Khi chạy, ứng dụng mở trực tiếp cửa sổ **Native Desktop GUI** mượt nhẹ, đồng thời cung cấp **Web Dashboard**, **Local REST API** và **MCP Server** trên `127.0.0.1` trong cùng một tệp thực thi duy nhất.
+1. [Key Capabilities](#key-capabilities)
+2. [System Architecture](#system-architecture)
+3. [Security & Isolation Model](#security--isolation-model)
+4. [Installation & Quick Start](#installation--quick-start)
+5. [Application Guide (6 Workspaces)](#application-guide-6-workspaces)
+6. [AI Agent Integration (MCP Server)](#ai-agent-integration-mcp-server)
+7. [Local REST API Overview](#local-rest-api-overview)
+8. [CLI Reference, Environment Variables & Portable Data Layout](#cli-reference-environment-variables--portable-data-layout)
+9. [Engineering Quality, Testing & CI/CD](#engineering-quality-testing--cicd)
+10. [Documentation Index & License](#documentation-index--license)
 
-| Phân hệ | Khả năng cốt lõi |
+---
+
+## Key Capabilities
+
+| Area | Technical Implementation |
 | :--- | :--- |
-| **Native Desktop GUI + Web UI** | Giao diện Dark Slate bằng `eframe`/`egui`, nhúng sẵn font tiếng Việt **Noto Sans** (không lỗi dấu hay ký tự vuông `□`), đi kèm Web UI tại `http://127.0.0.1:8765` (tự động chọn cổng dự phòng `8766..8785` nếu cổng `8765` đang bận ở chế độ GUI). |
-| **Dual-Engine Antidetect** | Quản lý song song **Camoucat** (nhân Firefox/Camoufox với `CAMOU_CONFIG_1..N` / `CAMOU_PREFS_1..N` cắt khối an toàn ≤ 2048 bytes) và **`adryfish/fingerprint-chromium`** (Chrome với cờ C++ `--fingerprint*`), kèm bộ sinh Fingerprint khớp từng HĐH (`Windows` / `macOS` / `Linux`). |
-| **Built-in Local Proxy Relay** | Tự khởi chạy relay loopback riêng `127.0.0.1:<port>` cho từng profile đang mở, xử lý xác thực `user:pass` cho HTTP CONNECT & SOCKS5 (RFC 1929) **không hiện popup đăng nhập**, **không lộ mật khẩu trong dòng lệnh/prefs**, hỗ trợ **đổi proxy nóng (Hot-Swap)** không cần tắt trình duyệt và chống rò rỉ DNS/WebRTC. |
-| **Window Tiler & Action Synchronizer** | Xếp lưới cửa sổ đa màn hình (`Auto`, `2×2`, `3×2`, `4×2` hoặc tùy chỉnh cột/hàng/gap) trên **Windows (Win32)** và **Linux (Hyprland / KDE Plasma / Sway / X11)**. Đồng bộ thao tác **Master → Slaves** theo cơ chế **Opt-in Debug Port**, không bao giờ gọi `Runtime.enable` trên Chromium slave, dùng chuẩn W3C **WebDriver BiDi** cho Camoucat, kèm **Random Jitter** (độ trễ & lệch tọa độ ngẫu nhiên). |
-| **Core Auto-Update & Smart UA Sync** | Tự động kiểm tra bản mới từ GitHub Releases (dùng `ETag` tiết kiệm quota, hỗ trợ `GITHUB_TOKEN`), tải tiếp nối (`HTTP Range`), kiểm tra **SHA-256**, giải nén và hoán đổi thư mục theo phiên bản (an toàn trên Windows). Khi kích hoạt nhân mới, **Smart UA Sync** chỉ cập nhật số phiên bản trình duyệt cho các profile `Auto` mà giữ nguyên WebGL, Canvas, màn hình, phần cứng. |
-| **Backup & Restore Cross-OS** | Sao lưu SQLite an toàn bằng `VACUUM INTO` (chống hỏng DB khi bật WAL), lọc bỏ thư mục Cache giúp tệp nhẹ hơn **70–90%**, hỗ trợ mã hóa **Argon2id + AES-256-GCM (`.cfbak`)** và gói **Cross-OS Cookies** (`cookies/<profile_id>.json`) giúp chuyển phiên đăng nhập mượt giữa **Linux ↔ Windows**. |
-| **AI-Ready (MCP Server & Diagnostics)** | Điều khiển trọn bộ tính năng trực tiếp từ **Antigravity, Claude Code, Codex** qua **Stdio (`--mcp`)** hoặc **Streamable HTTP (`/mcp`)**, kèm endpoint chẩn đoán `/api/diagnostics` tự động che mọi mật khẩu proxy & auth token. |
+| **Single-Binary Desktop + Server** | Native `eframe 0.31` / `egui 0.31` GUI on the main OS thread + background Tokio/Axum HTTP server (`127.0.0.1:8765`, automatic fallback `8766..8785` / `:0` in GUI mode; strict bind in `--headless`). Wayland Mesa EGL `vsync: false` avoids KDE `(Not Responding)` deadlocks ([ADR-0004](docs/adr/0004-native-gui-and-wayland-vsync.md)). |
+| **Dual-Engine Orchestration** | **Camoucat (Firefox):** Compact JSON chunked strictly at `<= 2048` bytes on UTF-8 char boundaries (`CAMOU_CONFIG_1..N`, `CAMOU_PREFS_1..N`) with strict `string \| bool \| i32` validation preventing Gecko `eForceQuit`.<br/>**`fingerprint-chromium` (Chrome):** Native C++ `--fingerprint*` switches, `--host-resolver-rules`, and WebRTC UDP isolation. |
+| **Built-In Local Proxy Relay** | Spawns one loopback `127.0.0.1:0` relay per running profile (`src/proxy_relay.rs`). Auto-detects HTTP `CONNECT`, plain HTTP, and SOCKS5; injects upstream auth in memory; supports **live upstream hot-swap** without restarting browsers ([ADR-0001](docs/adr/0001-local-proxy-relay.md)). |
+| **Process & Window Control** | **Windows:** Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), graceful `WM_CLOSE` pass before job termination, `EnumWindows`/`SetWindowPos` grid tiling with tool/helper-window filtering.<br/>**Linux:** Dedicated process groups (`SIGTERM` → `SIGKILL`) and `--class`/`app_id` tiling via `hyprctl`, `kdotool`, `swaymsg`, and `wmctrl`/`xdotool`. |
+| **Opt-In Action Synchronizer** | Standard launches never open debugging ports ([ADR-0002](docs/adr/0002-opt-in-debug-port.md)). Opt-in Master → Slaves replay uses minimal CDP (**never calling `Runtime.enable`**) on Chromium and W3C **WebDriver BiDi** (with clean `session.end` teardown) on Camoucat, applying randomized per-slave delay (`50–300 ms`) and pointer offset (`±2–4 px`) jitter. |
+| **Browser Core Lifecycle** | GitHub Releases checker with persisted `ETag` caching & optional `GITHUB_TOKEN`, HTTP `Range` resumable streaming downloads, incremental **SHA-256** verification, safe zip/tar extraction (Zip Slip & escaping-symlink rejection), versioned atomic directory swap, and **Smart UA Sync** for `Auto`-policy profiles. |
+| **Encrypted Cross-OS Backup** | Atomic SQLite WAL snapshots via `VACUUM INTO`, engine-specific cache pruning (70–90% size reduction), `Argon2id + AES-256-GCM` authenticated encryption (`.cfbak`, `CFBK01` AAD header), and decrypted per-profile `cookies/<profile_id>.json` portability bundles ([ADR-0003](docs/adr/0003-cross-os-cookie-portability.md)). |
+| **MCP Server & Self-Diagnostics** | Full JSON-RPC 2.0 MCP implementation over **Stdio (`--mcp`)** and **Streamable HTTP (`/mcp`)** with 18 tools, destructive `confirm: true` guards, and `GET /api/diagnostics` returning OS/DE status, active relays, running profiles, and the last 100 redacted log entries. |
 
 ---
 
-## 2. Cài đặt & Khởi chạy nhanh / Installation & Quick Start
+## System Architecture
 
-### Trên Windows (10 / 11)
+```mermaid
+flowchart TB
+    subgraph Control["Control Plane Clients"]
+        GUI["Native Desktop GUI (Default)<br/>eframe 0.31 / egui 0.31 · Noto Sans"]
+        Web["Embedded Dark-Mode Web UI<br/>rust-embed (Zero-NPM)"]
+        MCPStdio["AI Agent · MCP Stdio<br/>camoufox-manager --mcp"]
+        MCPHttp["AI Agent · Streamable HTTP<br/>POST /mcp + Bearer Token"]
+    end
 
-#### Cách 1: Dùng bản phát hành sẵn (Khuyên dùng)
-1. Tải `camoufox-manager-windows-x86_64.exe` tại mục **[GitHub Releases](https://github.com/vanluanp1/camoufox-manager/releases)**.
-2. Đặt file vào một thư mục riêng (ví dụ `D:\camoufox-manager\`) để dữ liệu được lưu gọn cùng chỗ.
-3. **Nhấp đúp trực tiếp** để mở cửa sổ **Native Desktop GUI**, hoặc chạy bằng PowerShell:
+    subgraph Binary["camoufox-manager (Single Pure-Rust Binary · 127.0.0.1)"]
+        Svc["Shared Service Layer (src/lib.rs :: service)<br/>RAII LaunchGuard · Input Sanitization"]
+        API["Axum REST API & Security Middleware<br/>Bearer Auth · Host/Origin Guard"]
+        MCP["MCP JSON-RPC 2.0 Router (18 Tools)"]
+        DB["SQLite WAL + Versioned Migrations<br/>(data/manager.db · Relative Paths)"]
+        FP["Pure-Rust Fingerprint + Smart UA Sync"]
+        Cores["Core Auto-Updater<br/>ETag · Range Resume · SHA-256 · Atomic Swap"]
+        Bak["Backup & Restore Engine<br/>VACUUM INTO · Argon2id + AES-256-GCM"]
+        Relay["Per-Profile Local Proxy Relay Pool<br/>127.0.0.1:0 (HTTP CONNECT / SOCKS5)"]
+        Eng["BrowserEngine Trait<br/>CamoucatEngine · ChromiumEngine"]
+        Proc["OS Process Supervisor<br/>Win32 Job Objects · Unix PGID"]
+        Tiler["WindowTiler Trait<br/>Win32 · Hyprland · KDE · Sway · X11"]
+        Sync["Action Synchronizer<br/>Stealth CDP (No Runtime.enable) · BiDi"]
+    end
+
+    subgraph Runtime["Isolated Browser Processes & Upstream Network"]
+        Camou["Camoucat (Firefox)<br/>CAMOU_CONFIG_* / CAMOU_PREFS_*"]
+        Chrome["fingerprint-chromium<br/>--fingerprint / --host-resolver-rules"]
+        Proxy["Upstream HTTP / HTTPS / SOCKS5 Proxies"]
+    end
+
+    GUI -->|"Tokio Handle + mpsc GuiEvent"| Svc
+    Web -->|"HTTP + Bearer"| API
+    MCPHttp -->|"HTTP + Bearer"| API
+    API --> Svc
+    API --> MCP
+    MCPStdio -->|"Clean stdin/stdout JSON-RPC"| MCP
+    MCP --> Svc
+    Svc --> DB
+    Svc --> FP
+    Svc --> Cores
+    Svc --> Bak
+    Svc --> Relay
+    Svc --> Eng
+    Svc --> Tiler
+    Svc --> Sync
+    Eng --> Proc
+    Proc --> Camou
+    Proc --> Chrome
+    Camou -->|"No-auth loopback"| Relay
+    Chrome -->|"No-auth loopback"| Relay
+    Relay -->|"Authenticated tunnel"| Proxy
+    Sync -.->|"Opt-in 127.0.0.1:0<br/>BiDi / Stealth CDP"| Camou
+    Sync -.->|"Opt-in 127.0.0.1:0<br/>Stealth CDP"| Chrome
+```
+
+### Modular Trait Boundaries
+
+OS-specific and engine-specific logic is strictly isolated behind Rust traits so individual browser engines, window managers, or sync transports can evolve independently:
+
+| Trait | Implementations | Location |
+| :--- | :--- | :--- |
+| `BrowserEngine` | `CamoucatEngine`, `ChromiumEngine` | `src/lib.rs`, `src/engine/` |
+| `WindowTiler` | `WindowsWindowTiler`, `LinuxWindowTiler` | `src/lib.rs`, `src/window_tiler/` |
+| `SyncTransport` | `CdpSyncTransport`, `BiDiSyncTransport` | `src/lib.rs`, `src/synchronizer.rs` |
+| `ProxyRelayHandle` | `LocalProxyRelay` | `src/config.rs`, `src/proxy_relay.rs` |
+| `ProcessHandle` | `ManagedProcess` (Win32 Job Object / Unix PGID) | `src/config.rs`, `src/process.rs` |
+
+---
+
+## Security & Isolation Model
+
+Security invariants are enforced in code and continuously verified by offline unit tests and CI lints:
+
+| Control | Implementation |
+| :--- | :--- |
+| **Loopback-Only Binding** | HTTP server, Local Proxy Relays, and opt-in debug ports bind exclusively to `127.0.0.1` — never `0.0.0.0`. |
+| **Authentication & Anti-CSRF** | 256-bit cryptographically random Bearer token (`data/auth.token`, mode `0600` on Unix) verified with constant-time comparison, combined with strict loopback `Host` and `Origin` checks against DNS rebinding and CSRF. |
+| **Zero Credential Exposure** | Upstream proxy credentials never appear in browser CLI arguments (`ps aux` / Task Manager), `prefs.js`, backups, or logs. All log and diagnostic pipelines run through centralized secret redaction. |
+| **Flag Injection & Concurrency Guards** | `start_url` (`http://`, `https://`, `about:blank` only; leading `-` rejected) and `extra_args` (blocking profile/proxy overrides and `--remote-debugging*` when `enable_debug == false`) are validated in both `service` and `engine`. An atomic RAII `LaunchGuard` prevents concurrent double-launches (`409 Conflict`). |
+| **Authenticated Backup Encryption** | `.cfbak` archives derive 256-bit keys via **Argon2id** (19 MiB, 2 iterations) and encrypt with **AES-256-GCM**, binding the 34-byte `CFBK01 \|\| salt \|\| nonce` header as AEAD Associated Data (AAD). Every ZIP/TAR entry is checked against Zip Slip and escaping symlinks before writing to disk. |
+| **Clean MCP Stdio Framing** | `Cargo.toml` sets `[lints.clippy] print_stdout = "deny"` and CI enforces `-D clippy::print_stdout`. All runtime logging goes strictly to `stderr` and rotating `data/logs/app.jsonl.*`. |
+| **Destructive Action Confirmation** | Destructive MCP tools (`delete_profile`, `restore_backup`) and bulk delete API calls require explicit `confirm: true`. |
+
+---
+
+## Installation & Quick Start
+
+### Windows (10 / 11)
+
+#### Option 1: Prebuilt Single Executable (Recommended)
+1. Download `camoufox-manager-windows-x86_64.exe` from **[GitHub Releases](https://github.com/vanluanp1/camoufox-manager/releases)** (includes embedded app icon and PE version metadata).
+2. Place it in a dedicated folder (e.g., `D:\camoufox-manager\`) and double-click to launch the Native Desktop GUI — or run from PowerShell:
    ```powershell
    .\camoufox-manager-windows-x86_64.exe
-   # Hoặc chạy chế độ chỉ server (không mở cửa sổ Desktop):
+   # Headless server-only mode (Web UI + REST API + HTTP MCP, no desktop window):
    .\camoufox-manager-windows-x86_64.exe --headless
    ```
-4. Mọi dữ liệu (`manager.db`, `profiles/`, `cores/`, `backups/`, `logs/`) tự tạo gọn trong thư mục `data\` cùng cấp với file `.exe`.
+3. All runtime state is automatically stored in `data\` next to the executable (Windows `\\?\` verbatim prefixes are normalized cleanly for browser CLI compatibility).
 
-#### Cách 2: Tự build từ mã nguồn trên Windows
-* **Với Rust + Visual Studio Build Tools (MSVC — chuẩn CI):**
+#### Option 2: Build from Source on Windows
+* **With Rust stable + Visual Studio C++ Build Tools (MSVC — matches CI):**
   ```powershell
   git clone https://github.com/vanluanp1/camoufox-manager.git
   cd camoufox-manager
   cargo build --release
   .\target\release\camoufox-manager.exe
   ```
-* **Với Rust GNU toolchain (`stable-x86_64-pc-windows-gnu`) + `w64devkit` (không cần cài Visual Studio):**
+* **With Rust GNU toolchain (`stable-x86_64-pc-windows-gnu`) + portable `w64devkit` (no Visual Studio required):**
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\path\to\w64devkit\bin;$env:PATH"
   $env:RUSTFLAGS = "-C link-self-contained=yes"
@@ -86,129 +195,94 @@
 
 ---
 
-### Trên Linux (CachyOS / Arch / Ubuntu / Debian)
+### Linux (CachyOS / Arch / Ubuntu / Debian)
 
-#### 1. Build và chạy nhanh
+#### 1. Build & Launch
 ```bash
 git clone https://github.com/vanluanp1/camoufox-manager.git
 cd camoufox-manager
 ./run.sh
 ```
-> **Lưu ý trên Ubuntu / Debian:** Cài trước các thư viện đồ họa cần cho `eframe`/`winit`/`glow`:
+> **Ubuntu / Debian build prerequisites** (graphics headers for `eframe`/`winit`/`glow`):
 > ```bash
 > sudo apt-get update && sudo apt-get install -y \
 >   libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev \
 >   libx11-dev libxcursor-dev libxrandr-dev libxi-dev
 > ```
 
-#### 2. Cài shortcut & biểu tượng vào Menu ứng dụng (KDE Plasma / Start Menu)
+#### 2. Install Desktop Menu Shortcut & Icons (KDE Plasma / FreeDesktop)
 ```bash
 ./scripts/install-desktop.sh
 ```
-Script sẽ cài biểu tượng `assets/icon-{64,256,512}.png` vào `~/.local/share/icons/hicolor/` và tạo `~/.local/share/applications/camoufox-manager.desktop` (có đủ `Exec=`, `TryExec=`, `Path=`, `StartupWMClass=camoufox-manager`) để ghim lên Taskbar/KRunner mà luôn nhận đúng thư mục `data/` của ứng dụng.
+Installs `assets/icon-{64,256,512}.png` to `~/.local/share/icons/hicolor/` and writes `~/.local/share/applications/camoufox-manager.desktop` with `Exec=`, `TryExec=`, `Path=`, and `StartupWMClass=camoufox-manager`.
 
-#### 3. Công cụ xếp cửa sổ tùy chọn trên Linux
-| Môi trường Desktop (DE) | Công cụ cần có |
+#### 3. Optional Linux Window Tiling Helpers
+| Desktop Environment | Tooling |
 | :--- | :--- |
 | **KDE Plasma (Wayland)** | `sudo pacman -S kdotool` |
-| **Hyprland** | Có sẵn `hyprctl` |
-| **Sway** | Có sẵn `swaymsg` |
-| **X11 (XFCE / i3 / Openbox / ...)** | `sudo pacman -S wmctrl xdotool` (hoặc `apt install wmctrl xdotool`) |
-| **GNOME Wayland** | Mutter chặn ứng dụng ngoài di chuyển cửa sổ (ứng dụng sẽ hiển thị cảnh báo rõ ràng). |
+| **Hyprland** | Built-in `hyprctl` |
+| **Sway** | Built-in `swaymsg` |
+| **X11 (XFCE / i3 / Openbox / ...)** | `sudo pacman -S wmctrl xdotool` (or `apt install wmctrl xdotool`) |
+| **GNOME Wayland** | Mutter restricts programmatic window placement; the UI surfaces an explicit warning. |
 
 ---
 
-## 3. Hướng dẫn sử dụng ứng dụng / User Guide
+## Application Guide (6 Workspaces)
 
-Khi mở ứng dụng lần đầu, làm theo **3 bước khởi động nhanh**:
-1. Vào tab **Browser Cores** → nhấn **Kiểm tra cập nhật** rồi **Cài đặt / Cập nhật** để tải nhân **Camoucat** và/hoặc **fingerprint-chromium** (nếu máy bạn đã có cache Camoucat hệ thống, ứng dụng sẽ tự nhận diện ngay khi khởi động).
-2. *(Tùy chọn)* Vào tab **Proxies** → dán danh sách proxy và nhấn **+ Thêm Proxy**, sau đó bấm **Check tất cả** để lấy Exit IP, độ trễ và GeoIP/múi giờ.
-3. Vào tab **Profiles** → nhấn **+ Tạo Profile** → chọn Engine, HĐH mục tiêu, Proxy → nhấn **Lưu** rồi bấm **Mở**.
+First-run checklist:
+1. Open **Browser Cores** → click **Check Updates** and install **Camoucat** and/or **fingerprint-chromium** (existing host Camoucat caches are auto-discovered on startup).
+2. *(Optional)* Open **Proxies** → paste your proxy list and run **Check All** to populate latency, exit IP, and GeoIP metadata.
+3. Open **Profiles** → click **+ Create Profile** → pick engine, target OS, and proxy → save and launch.
 
-> Bạn cũng có thể bấm nút **Mở Web UI** ở góc dưới thanh bên trái để quản lý song song qua trình duyệt tại `http://127.0.0.1:<port>`.
+### 1. Profiles
+* Create, edit, clone, filter (by engine, group, tag, search text), and bulk-operate (**Launch / Stop / Assign Proxy / Assign Group / Delete**) profiles.
+* Choose **Engine** (`Camoucat` / `Chromium`), **OS Target** (`Windows` / `macOS` / `Linux`), and **Core Policy** (`Auto` follows active core with Smart UA Sync; `Pin` locks an exact core version).
+* Randomize OS-coherent fingerprints or inspect/edit raw JSON; export/import per-profile **Cookies JSON**; trigger one-click **Quick Grid Arrange** (`Auto`, `2×2`, `3×2`, `4×2`).
 
----
-
-### 3.1. Quản lý Profiles
-* **Tạo / Chỉnh sửa Profile:**
-  * **Engine:** Chọn `Camoucat` (Firefox) hoặc `Chromium` (`fingerprint-chromium`).
-  * **HĐH giả lập (`OS Target`):** `Windows`, `macOS`, hoặc `Linux`. Khi đổi HĐH, ứng dụng tự đồng bộ lại bộ Fingerprint khớp nền tảng (User-Agent, `navigator.platform`, WebGL, danh sách font, kích thước màn hình).
-  * **Chính sách nhân (`Core Policy`):**
-    * `Auto`: Tự dùng nhân Active mới nhất và tự cập nhật số phiên bản UA khi nâng cấp nhân (**Smart UA Sync**).
-    * `Pin`: Cố định vào một phiên bản nhân cụ thể, không bao giờ tự thay đổi UA hay nhân.
-  * **Randomize Fingerprint:** Tạo bộ định danh mới bất kỳ lúc nào hoặc chỉnh tay JSON cấu hình nâng cao.
-  * **Chế độ Debug (`enable_debug`):** Mặc định **TẮT** để đảm bảo profile chạy sạch không mở cổng debug (ADR-0002). Chỉ bật khi cần dùng cho **Action Synchronizer** hoặc tự động hóa.
-* **Thao tác nhanh & hàng loạt:**
-  * Tìm kiếm theo tên, ghi chú, thẻ (`#tag`), nhóm, proxy; lọc theo Engine & Nhóm.
-  * Tích chọn nhiều profile để **Mở / Đóng / Gán Proxy / Gán Nhóm / Xóa** hàng loạt.
-  * Nút **Cookie** trên mỗi dòng cho phép **Export / Import Cookies JSON** (hỗ trợ cả mảng `[...]` và `{ "cookies": [...] }`).
-  * Thanh **Xếp lưới nhanh (`Auto`, `2×2`, `3×2`, `4×2`)** sắp xếp ngay toàn bộ cửa sổ đang chạy.
-* **Đóng trình duyệt an toàn:** Khi bấm **Đóng**, ứng dụng gửi tín hiệu đóng êm (`WM_CLOSE` trên Windows / `SIGTERM` trên Linux) để trình duyệt kịp ghi cookie & SQLite WAL trước khi thu hồi toàn bộ tiến trình con bằng **Win32 Job Object** (Windows) hoặc **Process Group** (Linux), tránh hoàn toàn tiến trình rác (zombie).
-
----
-
-### 3.2. Quản lý Proxies & Local Proxy Relay
-* **Định dạng nhập hỗ trợ (đơn lẻ hoặc dán nhiều dòng, tự bỏ dòng trống, bỏ comment `#` và tự lọc trùng):**
+### 2. Proxies & Local Proxy Relay
+* Bulk-import proxies with automatic comment stripping (`#`), strict IPv6 & `:port` validation, and deduplication:
   ```text
   103.120.10.5:8080
-  103.120.10.5:8080:myuser:mypass
-  myuser:mypass@103.120.10.5:8080
-  http://myuser:mypass@proxy.example.com:8080
+  103.120.10.5:8080:username:password
+  username:password@103.120.10.5:8080
+  http://username:password@proxy.example.com:8080
   https://proxy.example.com:443
-  socks5://myuser:mypass@45.77.12.34:1080
+  socks5://username:password@45.77.12.34:1080
   socks5h://[::1]:1080
   ```
-* **Kiểm tra Proxy & GeoIP tự động:** Bấm **Check tất cả** hoặc **Check đã chọn** để kiểm tra đồng thời tới 16 proxy, ghi nhận trạng thái (`Live` / `Dead`), độ trễ (ms), Exit IP, quốc gia/thành phố/múi giờ (dùng file `.mmdb` cục bộ nếu có). Với các profile đang dừng gắn proxy Live, ứng dụng tự đồng bộ múi giờ & tọa độ GeoIP vào Fingerprint.
-* **Cơ chế Local Proxy Relay & Đổi Proxy nóng (Hot-Swap):**
-  * Trình duyệt chỉ kết nối tới `127.0.0.1:<ephemeral_port>` không cần mật khẩu; mọi xác thực upstream do `camoufox-manager` xử lý trong bộ nhớ.
-  * Khi bạn đổi hoặc gỡ proxy của một profile **đang chạy**, relay tự chuyển hướng kết nối mới ngay lập tức mà **không cần khởi động lại trình duyệt**.
+* Concurrent proxy checker (up to 16 in flight) detects exit IP, latency, and local MaxMind `.mmdb` GeoIP, syncing timezone/locale/coordinates into stopped profiles.
+* Reassigning or removing a proxy on a **running** profile hot-swaps the Local Proxy Relay upstream immediately with zero browser restart.
 
----
+### 3. Sync & Window Tiler
+* **Window Tiler:** Enumerate host monitors, select target display, choose a preset (`Auto`, `2×2`, `3×2`, `4×2`) or custom rows/cols/gap, and tile all or selected running windows.
+* **Action Synchronizer:** Use the built-in **Opt-in Debug Launcher** to start participating profiles with loopback debug ports, assign **1 Master** and **N Slaves**, tune **Random Jitter** (`Min/Max ms`, `Click ±px`), and start live synchronization plus quick **Broadcast** controls (`Navigate URL`, `Reload`, `Back`, `Forward`).
 
-### 3.3. Sync & Xếp lưới cửa sổ (Window Tiler & Action Synchronizer)
-* **Tự sắp xếp cửa sổ (Window Tiler):**
-  * Chọn màn hình đích (hỗ trợ đa màn hình), chọn bố cục nhanh (`Auto`, `2×2`, `3×2`, `4×2`) hoặc nhập số cột, số hàng, khoảng cách `Gap (px)`.
-  * Chọn danh sách profile đang chạy (để trống = xếp tất cả) rồi bấm **Xếp lưới ngay**.
-* **Đồng bộ thao tác (Action Synchronizer):**
-  1. Mở rộng mục **Mở nhanh profile với Debug Port (Opt-in)** để khởi chạy các profile cần đồng bộ với cờ debug cục bộ.
-  2. Chọn 1 **Master** (cửa sổ bạn thao tác trực tiếp) và tích chọn 1 hoặc nhiều **Slaves**.
-  3. Chỉnh **Random Jitter** (mặc định `Min 50ms`, `Max 250ms`, `Click ±3px`) để mỗi cửa sổ Slave nhận thao tác với độ trễ và lệch pixel ngẫu nhiên tự nhiên.
-  4. Nhấn **Bắt đầu Sync**. Bạn có thể dùng thêm thanh **Broadcast nhanh** (`Mở URL`, `Tải lại`, `Quay lại`, `Tiến tới`) gửi lệnh đồng loạt tới toàn bộ Slaves.
+### 4. Browser Cores
+* Check upstream GitHub Releases for `daijro/camoucat` and `adryfish/fingerprint-chromium` with `ETag` caching (`304 Not Modified` preserves rate quota).
+* Stream downloads with live progress bar, HTTP `Range` resume, **SHA-256** verification, and atomic versioned swap; keep multiple versions side-by-side for instant rollback.
+* Toggle **Smart UA Sync** when activating a new core so `Auto` profiles align their browser version tokens without altering hardware/WebGL/screen identity.
 
----
+### 5. Backup, Restore & Cross-OS Migration
+* **Create Backup:** Choose `Full` (atomic `VACUUM INTO` DB snapshot + all profiles/proxies/settings) or `Selected` profiles; enable **Exclude Cache** (70–90% smaller), **Cross-OS Cookies Bundle** (`cookies/<profile_id>.json`), and optional **AES-256-GCM password encryption** (`.cfbak`).
+* **Restore:** Drop any `.zip` / `.cfbak` into `data/backups/` for automatic discovery.
+  * **`Merge` (default):** Imports profiles/proxies without overwriting existing records (remaps colliding UUIDs).
+  * **`Full`:** Creates a `pre-restore-*.db` safety snapshot first, restores full state, preserves/re-discovers valid host `core_versions`, and automatically imports Cross-OS cookies when `manifest.source_os != current_os`.
 
-### 3.4. Quản lý Browser Cores & Smart UA Sync
-* Bấm **Kiểm tra cập nhật (Check Updates)** để truy vấn bản phát hành mới nhất của `daijro/camoucat` và `adryfish/fingerprint-chromium` từ GitHub (có cache `ETag` tránh hết quota).
-* Bấm **Cài đặt / Cập nhật** (để trống ô phiên bản để lấy bản mới nhất, hoặc nhập rõ tag phiên bản). Thanh tiến trình hiển thị trực tiếp các bước: *Tải xuống → Xác thực SHA-256 → Giải nén → Kích hoạt*.
-* Tích chọn **Smart UA Sync** khi kích hoạt một phiên bản để đồng bộ phiên bản trình duyệt cho toàn bộ profile `Core Policy = Auto` (profile `Pin` được giữ nguyên).
-* Có thể giữ song song nhiều phiên bản để rollback tức thì; phiên bản đang kích hoạt hoặc đang có profile chạy sẽ được bảo vệ khỏi thao tác xóa nhầm.
-
----
-
-### 3.5. Backup, Restore & Chuyển máy (Linux ↔ Windows)
-* **Tạo bản sao lưu (Create Backup):**
-  * Đóng tất cả profile cần sao lưu trước khi chạy.
-  * Chọn chế độ **Full Backup** (toàn bộ DB SQLite bằng `VACUUM INTO` + toàn bộ profile + proxy + cài đặt) hoặc **Profiles đã chọn** (`Selected`).
-  * Khuyên bật **Bỏ qua Cache** (giảm 70–90% dung lượng, vẫn giữ nguyên cookies, đăng nhập, LocalStorage, IndexedDB, extensions, bookmarks).
-  * Bật **Xuất Cross-OS Cookies** nếu dự định chuyển sang hệ điều hành khác.
-  * Nhập **Mật khẩu mã hóa** để xuất tệp `.cfbak` (mã hóa **Argon2id + AES-256-GCM**); để trống sẽ xuất tệp `.zip`.
-* **Khôi phục (Restore):**
-  * Chỉ cần chép tệp `.zip` / `.cfbak` vào thư mục `data/backups/`, ứng dụng tự nhận diện ngay khi bấm **Làm mới**.
-  * **`Merge` (An toàn mặc định):** Gộp thêm profile/proxy từ bản backup, tự sinh UUID mới nếu trùng ID để **không bao giờ ghi đè** profile đang có.
-  * **`Full`:** Tự tạo bản dự phòng `pre-restore-*.db` trước khi khôi phục toàn bộ DB & profile, đồng thời tự bảo toàn/quét lại các Browser Core có sẵn trên máy đích.
-
-| Tình huống di chuyển | Cách làm khuyên dùng |
+| Migration Scenario | Recommended Approach |
 | :--- | :--- |
-| **Cùng HĐH** (Windows ↔ Windows hoặc Linux ↔ Linux) | Đóng hết profile rồi copy nguyên thư mục `data/`. Toàn bộ đường dẫn trong SQLite đều là đường dẫn tương đối. |
-| **Khác HĐH** (Linux ↔ Windows) | Tạo Backup có tích **Cross-OS Cookies** (do Chromium mã hóa `Default/Cookies` theo DPAPI của Windows khác với Keyring của Linux), rồi chép file backup sang `data/backups/` của máy đích và chọn **Khôi phục**. |
+| **Same OS** (Windows ↔ Windows or Linux ↔ Linux) | Stop all profiles and copy the entire portable `data/` directory. All SQLite paths are relative. |
+| **Cross OS** (Linux ↔ Windows) | Create a backup with **Cross-OS Cookies** enabled (bridges Windows DPAPI vs. Linux Keyring Chromium cookie encryption), copy the archive into `data/backups/` on the destination host, and restore. |
+
+### 6. MCP, API & Diagnostics
+* One-click copy for **Stdio** and **Streamable HTTP** MCP configs with masked/toggleable Bearer token.
+* Configure persistent **Global Settings** (auto-update cores, scheduled daily auto-backup + retention count, bind port, default grid geometry, default jitter).
+* Live **Redacted Diagnostics** viewer (filterable by log level and keyword) with one-click **Copy Diagnostics for AI**.
 
 ---
 
-### 3.6. MCP, REST API & Chẩn đoán hệ thống
+## AI Agent Integration (MCP Server)
 
-Tab **MCP, API & Diagnostics** cung cấp sẵn nút copy cấu hình cho **Antigravity, Claude Code, Codex**:
-
-#### Kết nối AI Agent qua MCP — Stdio Mode (Khuyên dùng cho Agent local)
+### Stdio Mode (Recommended for Local Desktop Agents)
 ```json
 {
   "mcpServers": {
@@ -220,8 +294,8 @@ Tab **MCP, API & Diagnostics** cung cấp sẵn nút copy cấu hình cho **Anti
 }
 ```
 
-#### Kết nối AI Agent qua MCP — Streamable HTTP Mode
-Lấy Bearer Token từ giao diện tab MCP hoặc đọc trực tiếp tại `data/auth.token`:
+### Streamable HTTP Mode (Connect to Running Instance)
+Read the local token from `data/auth.token` (or copy directly from the **MCP, API & Diagnostics** tab):
 ```json
 {
   "mcpServers": {
@@ -236,103 +310,110 @@ Lấy Bearer Token từ giao diện tab MCP hoặc đọc trực tiếp tại `d
 }
 ```
 
-#### Các nhóm công cụ MCP hỗ trợ (18 tools)
-* **Profiles:** `list_profiles`, `create_profile`, `update_profile`, `delete_profile` *(yêu cầu `confirm: true`)*, `launch_profile`, `stop_profile`
-* **Window & Sync:** `arrange_windows`, `start_sync`, `stop_sync`, `sync_navigate`
-* **Proxies:** `list_proxies`, `add_proxy`, `check_proxy`
-* **Cores:** `core_status`, `update_core`
-* **Backup & Diagnostics:** `create_backup`, `restore_backup` *(yêu cầu `confirm: true`)*, `get_diagnostics`
+### MCP Tool Catalog (18 Tools)
 
-#### Cài đặt hệ thống & Chẩn đoán
-* Chỉnh các giá trị mặc định cho Auto-Update Core, Auto-Backup định kỳ (và số bản giữ lại), Bind Port, lưới cửa sổ mặc định và Random Jitter mặc định.
-* Bấm **Copy Diagnostics cho AI** để sao chép ảnh chụp JSON gồm OS/DE, các nhân đang kích hoạt, profile đang chạy, relay đang hoạt động và 100 dòng nhật ký mới nhất đã tự che mọi bí mật.
+| Category | Tools |
+| :--- | :--- |
+| **Profiles** | `list_profiles`, `create_profile`, `update_profile`, `delete_profile` *(requires `confirm: true`)*, `launch_profile`, `stop_profile` |
+| **Window & Sync** | `arrange_windows`, `start_sync`, `stop_sync`, `sync_navigate` |
+| **Proxies** | `list_proxies`, `add_proxy`, `check_proxy` |
+| **Browser Cores** | `core_status`, `update_core` |
+| **Backup & Ops** | `create_backup`, `restore_backup` *(requires `confirm: true`)*, `get_diagnostics` |
 
 ---
 
-## 4. Tùy chọn dòng lệnh (CLI) & Biến môi trường
+## Local REST API Overview
 
-### Tham số CLI
-| Tham số | Mô tả |
-| :--- | :--- |
-| *(mặc định, không cờ)* | Mở **Native Desktop GUI** + chạy nền Local API, Web UI & HTTP `/mcp` (tự fallback cổng nếu `8765` bận). |
-| `--headless` / `--server-only` | Chỉ chạy Local HTTP Server (Web UI + REST API + `/mcp`), không mở cửa sổ Desktop. |
-| `--mcp` | Chạy chế độ **MCP Stdio** JSON-RPC 2.0 thuần (`stdout` sạch hoàn toàn, log chỉ ghi ra `stderr` & tệp). |
-| `--port <PORT>` / `-p <PORT>` | Chỉ định cố định cổng lắng nghe trên `127.0.0.1` (báo lỗi nếu cổng bận). |
-| `--data-dir <PATH>` | Tùy chỉnh thư mục dữ liệu portable (mặc định là `./data` neo theo vị trí file thực thi). |
-| `--no-auto-update` | Bỏ qua bước kiểm tra bản cập nhật Browser Core lúc khởi động. |
+All `/api/*` and `/mcp` endpoints require `Authorization: Bearer <token>` and a loopback `Host`/`Origin` header.
 
-### Biến môi trường tùy chọn
-| Biến môi trường | Tác dụng |
+| Domain | Endpoints |
 | :--- | :--- |
-| `CAMOUFOX_DATA_DIR` | Ghi đè đường dẫn thư mục `data/` (ưu tiên sau `--data-dir`). |
-| `CAMOUFOX_GEOIP_PATH` | Đường dẫn trực tiếp tới tệp MaxMind `.mmdb` cho tra cứu GeoIP offline. |
-| `GITHUB_TOKEN` | Personal Access Token GitHub giúp nâng hạn mức kiểm tra/tải Core từ 60 lên 5.000 lượt/giờ. |
-| `RUST_LOG` | Tùy chỉnh mức log `tracing` (mặc định `camoufox_manager=info,tower_http=info,warn`). |
+| **Profiles** | `GET/POST /api/profiles` · `GET/PUT/DELETE /api/profiles/{id}` · `POST /api/profiles/bulk` · `POST /api/profiles/{id}/{clone,randomize-fp,launch,stop}` · `GET/POST /api/profiles/{id}/cookies` |
+| **Proxies** | `GET/POST /api/proxies` · `DELETE /api/proxies/{id}` · `POST /api/proxies/check` |
+| **Cores** | `GET /api/cores` · `POST /api/cores/{check,install,activate}` · `GET /api/cores/tasks/{task_id}` · `DELETE /api/cores/{engine}/{version}` |
+| **Window & Sync** | `GET /api/windows/monitors` · `POST /api/windows/arrange` · `GET /api/sync/status` · `POST /api/sync/{start,stop,navigate,reload,back,forward}` |
+| **Backups** | `GET /api/backups` · `POST /api/backups/{create,restore}` · `DELETE /api/backups/{filename}` |
+| **System & MCP** | `GET/PUT /api/settings` · `GET /api/mcp/config` · `GET /api/diagnostics` · `POST /mcp` |
 
 ---
 
-## 5. Cấu trúc thư mục dữ liệu Portable (`data/`) & Bảo mật
+## CLI Reference, Environment Variables & Portable Data Layout
 
+### CLI Flags
 ```text
-data/
-├── manager.db          # SQLite (WAL mode) — chỉ lưu đường dẫn tương đối
-├── auth.token          # Bearer Token ngẫu nhiên 256-bit (0600 trên Linux)
-├── profiles/<id>/      # Dữ liệu tách biệt từng profile trình duyệt
-├── cores/
-│   ├── camoucat/<ver>/ # Các phiên bản nhân Camoucat đã cài
-│   └── chromium/<ver>/ # Các phiên bản nhân fingerprint-chromium đã cài
-├── backups/            # Kho lưu trữ .zip / .cfbak & pre-restore-*.db
-├── geoip/              # Đặt tệp .mmdb tại đây để tra cứu GeoIP offline
-└── logs/app.jsonl.*    # Nhật ký JSON xoay vòng hàng ngày (đã redact secret)
+camoufox-manager [OPTIONS]
+
+Options:
+      --mcp                 Run pure MCP Stdio JSON-RPC 2.0 server (stdout strictly reserved for MCP)
+      --headless            Run HTTP API, Web UI & HTTP MCP only (no desktop window; alias: --server-only)
+  -p, --port <PORT>         Bind port on 127.0.0.1 (disables GUI auto-fallback; fails strictly if busy)
+      --data-dir <PATH>     Override portable data directory (default: <app-root>/data)
+      --no-auto-update      Skip background GitHub core update check on startup
+  -h, --help                Print help
+  -V, --version             Print version
 ```
 
-**Mô hình bảo mật cục bộ:**
-* Mọi cổng lắng nghe (Web API, Proxy Relay, Debug Port Opt-in) chỉ bind trên loopback **`127.0.0.1`**.
-* Middleware kiểm tra tiêu đề **`Host`** và **`Origin`** chống tấn công DNS Rebinding / CSRF từ trang web ngoài.
-* Mọi endpoint `/api/*` và `/mcp` đều yêu cầu `Authorization: Bearer <token>` khớp `data/auth.token`.
-* Thao tác phá hủy qua MCP (`delete_profile`, `restore_backup`) bắt buộc truyền tường minh `confirm: true`.
-* Toàn bộ log và `/api/diagnostics` tự động che mật khẩu proxy (`user:pass@`), header `Authorization`, và auth token.
-
----
-
-## 6. Xử lý sự cố nhanh / Quick Troubleshooting
-
-| Triệu chứng | Cách xử lý nhanh |
+### Environment Variables
+| Variable | Purpose |
 | :--- | :--- |
-| **Không mở được profile vì thiếu Browser Core** | Vào tab **Browser Cores** → nhấn **Kiểm tra cập nhật** → **Cài đặt / Cập nhật** nhân `Camoucat` hoặc `Chromium`. |
-| **Kiểm tra cập nhật báo HTTP `403 API rate limit exceeded`** | GitHub giới hạn 60 req/giờ cho IP chưa đăng nhập. Đặt biến môi trường `GITHUB_TOKEN` rồi mở lại app. |
-| **Profile không xuất hiện trong danh sách Sync** | Launch thường không mở debug port (chống lộ dấu vết). Dùng mục **Mở nhanh profile với Debug Port (Opt-in)** trong tab **Sync & Tiler**. |
-| **Mất đăng nhập Chromium sau khi copy tay `data/` giữa Linux ↔ Windows** | Dùng **Backup & Restore** có tích chọn **Cross-OS Cookies** hoặc Export/Import **Cookies JSON** trên từng profile. |
-| **Xếp cửa sổ trên Linux không hoạt động** | Cài `kdotool` (KDE Wayland) hoặc `wmctrl` + `xdotool` (X11). GNOME Wayland không cho ứng dụng ngoài di chuyển cửa sổ. |
-| **Cần gửi lỗi cho AI hoặc người bảo trì kiểm tra** | Vào tab **MCP, API & Diagnostics** → nhấn **Copy Diagnostics cho AI** (hoặc đọc `data/logs/app.jsonl.*`). |
+| `CAMOUFOX_DATA_DIR` | Override portable `data/` directory path (overridden by `--data-dir`). |
+| `CAMOUFOX_GEOIP_PATH` | Direct path to a MaxMind `.mmdb` database for offline GeoIP lookups. |
+| `GITHUB_TOKEN` | GitHub Personal Access Token (raises Releases API rate limit from 60 to 5,000 req/hr). |
+| `RUST_LOG` | `tracing` log filter (default: `camoufox_manager=info,tower_http=info,warn`). |
 
-Xem đầy đủ bảng chẩn đoán chuyên sâu tại [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+### Portable `data/` Layout
+```text
+data/
+├── manager.db          # SQLite WAL database (all stored paths are data/-relative)
+├── auth.token          # 256-bit Bearer token (0600 on Unix)
+├── profiles/<id>/      # Isolated browser user-data directories
+├── cores/
+│   ├── camoucat/<ver>/ # Managed Camoucat (Firefox) installations
+│   └── chromium/<ver>/ # Managed fingerprint-chromium installations
+├── backups/            # .zip / .cfbak archives & automatic pre-restore-*.db snapshots
+├── geoip/              # Optional local MaxMind .mmdb database
+└── logs/app.jsonl.*    # Daily rotating redacted JSON logs
+```
 
 ---
 
-## 7. Tài liệu kỹ thuật & Phát triển / Developer Docs
+## Engineering Quality, Testing & CI/CD
 
-* **[ARCHITECTURE.md](ARCHITECTURE.md):** Sơ đồ hệ thống, ranh giới trait (`BrowserEngine`, `WindowTiler`, `SyncTransport`, `ProxyRelay`), vòng đời Launch / Proxy / Backup / Core Update & SQLite schema.
-* **[AGENTS.md](AGENTS.md):** Bản đồ mã nguồn, các bất biến kiến trúc bắt buộc và hướng dẫn bảo trì dành cho AI Agent.
-* **[.agent/rules/rust-conventions.md](.agent/rules/rust-conventions.md):** Quy chuẩn code Rust & `eframe`/`egui` (cấm `println!`, `thiserror`, async safety, kiểm tra glyph Noto Sans).
-* **[docs/PROTOCOL_NOTES.md](docs/PROTOCOL_NOTES.md):** Chi tiết `CAMOU_CONFIG_*`/`CAMOU_PREFS_*`, cờ `fingerprint-chromium`, CDP không `Runtime.enable`, W3C WebDriver BiDi, Smart UA Sync và danh sách loại trừ Cache.
-* **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md):** Playbook xử lý sự cố theo triệu chứng → nguyên nhân → lệnh khắc phục.
-* **Architecture Decision Records (ADRs):**
-  * [ADR-0001: Local Proxy Relay](docs/adr/0001-local-proxy-relay.md)
-  * [ADR-0002: Opt-In Debug Port & No `Runtime.enable`](docs/adr/0002-opt-in-debug-port.md)
-  * [ADR-0003: Cross-OS Cookie Portability](docs/adr/0003-cross-os-cookie-portability.md)
-  * [ADR-0004: Native GUI & Wayland VSync](docs/adr/0004-native-gui-and-wayland-vsync.md)
-* **[CHANGELOG.md](CHANGELOG.md):** Nhật ký phiên bản, DB migrations và tương thích nhân trình duyệt.
+Every commit and pull request is validated on both **`ubuntu-latest`** and **`windows-latest`** via [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
-### Quality Gate cho Contributor
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings -D clippy::print_stdout
 cargo test
 ```
 
+* **Zero compiler / Clippy warnings** across all targets (`lib`, `bin`, `tests`).
+* **90 offline unit & integration tests** on Windows (`89` on Linux) covering:
+  * SQLite migrations (`PRAGMA user_version`), foreign keys, and `VACUUM INTO` hot snapshots.
+  * Local Proxy Relay HTTP CONNECT / SOCKS5 RFC 1929 auth and live upstream hot-swap over mock loopback TCP servers.
+  * Strict `CAMOU_PREFS_*` `i32` bounds, UTF-8 boundary chunking (`<= 2048` bytes), Smart UA Sync, and CLI flag-injection guards.
+  * Argon2id + AES-256-GCM `.cfbak` roundtrip, AAD tamper detection, Zip Slip rejection, cache pruning, and host-core preservation on full restore.
+  * Stealth CDP (`Runtime.enable` block) & W3C WebDriver BiDi (`session.end` restart) sync transports.
+  * Win32 Job Objects, Windows exit watcher, Win32 window candidate ranking & monitor enumeration, Windows verbatim path normalization, and embedded Noto Sans TTF `cmap` glyph coverage across all `src/gui/*.rs`.
+* **Tagged Release Automation:** Pushing a `v*` tag builds and publishes `camoufox-manager-linux-x86_64` and `camoufox-manager-windows-x86_64.exe` with verified PE version metadata and SHA-256 checksums.
+
 ---
 
-## Giấy phép / License
+## Documentation Index & License
 
-Phát hành theo giấy phép **MIT License**.
+* **[docs/README.vi.md](docs/README.vi.md)** — Full Vietnamese User Guide (Hướng dẫn Tiếng Việt).
+* **[ARCHITECTURE.md](ARCHITECTURE.md)** — System diagrams, trait boundaries, launch/relay/backup/update lifecycles & SQLite ER schema.
+* **[AGENTS.md](AGENTS.md)** — Repository map, architectural invariants & AI-maintainer guide.
+* **[.agent/rules/rust-conventions.md](.agent/rules/rust-conventions.md)** — Mandatory Rust & `eframe`/`egui` coding standards.
+* **[docs/PROTOCOL_NOTES.md](docs/PROTOCOL_NOTES.md)** — Wire formats for `CAMOU_CONFIG_*`/`CAMOU_PREFS_*`, Chromium flags, Stealth CDP, WebDriver BiDi, Smart UA Sync & cache filters.
+* **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** — Symptom → Root Cause → Diagnostic / Fix matrix.
+* **Architecture Decision Records (ADRs):**
+  * [ADR-0001: Built-In Local Proxy Relay](docs/adr/0001-local-proxy-relay.md)
+  * [ADR-0002: Opt-In Debug Ports & `Runtime.enable`-Free Sync](docs/adr/0002-opt-in-debug-port.md)
+  * [ADR-0003: Cross-OS Cookie Portability & Relative-Path Storage](docs/adr/0003-cross-os-cookie-portability.md)
+  * [ADR-0004: Pure-Rust Native GUI & Wayland VSync Resilience](docs/adr/0004-native-gui-and-wayland-vsync.md)
+* **[CHANGELOG.md](CHANGELOG.md)** — Version history, migrations & QA hardening log.
+
+### License
+
+Released under the **[MIT License](LICENSE)**.
