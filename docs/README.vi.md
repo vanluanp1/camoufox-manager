@@ -33,6 +33,27 @@
 
 **Camoufox Manager** được viết 100% bằng **Rust** (không cần Python, không cần Node.js, không dùng Electron/WebView2). Khi chạy, ứng dụng mở trực tiếp cửa sổ **Native Desktop GUI** mượt nhẹ, đồng thời cung cấp **Web Dashboard**, **Local REST API** và **MCP Server** trên `127.0.0.1` trong cùng một tệp thực thi duy nhất.
 
+<p align="center">
+  <img src="screenshots/desktop-profiles.png" alt="Camoufox Manager — Quản lý Profiles" width="100%" />
+  <br/>
+  <em>Giao diện Native Desktop GUI bằng Rust thuần (Dark Slate) — Quản lý Profiles Dual-Engine, Proxy Relay &amp; Xếp lưới nhanh</em>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="screenshots/desktop-sync-tiler.png" alt="Sync & Xếp lưới cửa sổ" width="100%" />
+      <br/>
+      <em>Tự sắp xếp cửa sổ đa màn hình (Window Tiler) &amp; Đồng bộ thao tác kèm Random Jitter</em>
+    </td>
+    <td width="50%" align="center">
+      <img src="screenshots/desktop-mcp-diag.png" alt="MCP, API & Diagnostics" width="100%" />
+      <br/>
+      <em>Cấu hình MCP Server (Stdio &amp; Streamable HTTP) cho AI Agent &amp; Cài đặt hệ thống</em>
+    </td>
+  </tr>
+</table>
+
 | Phân hệ | Khả năng cốt lõi |
 | :--- | :--- |
 | **Native Desktop GUI + Web UI** | Giao diện Dark Slate bằng `eframe`/`egui`, nhúng sẵn font tiếng Việt **Noto Sans** (không lỗi dấu hay ký tự vuông `□`), đi kèm Web UI tại `http://127.0.0.1:8765` (tự động chọn cổng dự phòng `8766..8785` nếu cổng `8765` đang bận ở chế độ GUI). |

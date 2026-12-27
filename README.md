@@ -46,6 +46,31 @@
 
 ---
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/desktop-profiles.png" alt="Camoufox Manager — Native Rust Desktop GUI (Profiles Workspace)" width="100%" />
+  <br/>
+  <em>Native Rust Desktop GUI (<code>eframe</code>/<code>egui</code> Dark Slate) — Dual-Engine Profiles, Core Auto-Versioning, Local Proxy Relay &amp; Quick Grid Tiling</em>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/desktop-sync-tiler.png" alt="Window Tiler & Action Synchronizer" width="100%" />
+      <br/>
+      <em>Multi-Monitor Window Tiler &amp; Opt-In Action Synchronizer with Random Jitter</em>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/desktop-mcp-diag.png" alt="MCP Server & Diagnostics" width="100%" />
+      <br/>
+      <em>Dual-Transport MCP Server (Stdio &amp; Streamable HTTP), Global Settings &amp; Redacted Diagnostics</em>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Table of Contents
 
 1. [Key Capabilities](#key-capabilities)
@@ -388,7 +413,7 @@ cargo test
 ```
 
 * **Zero compiler / Clippy warnings** across all targets (`lib`, `bin`, `tests`).
-* **90 offline unit & integration tests** on Windows (`89` on Linux) covering:
+* **91 offline unit & integration tests** on Windows (`90` on Linux) covering:
   * SQLite migrations (`PRAGMA user_version`), foreign keys, and `VACUUM INTO` hot snapshots.
   * Local Proxy Relay HTTP CONNECT / SOCKS5 RFC 1929 auth and live upstream hot-swap over mock loopback TCP servers.
   * Strict `CAMOU_PREFS_*` `i32` bounds, UTF-8 boundary chunking (`<= 2048` bytes), Smart UA Sync, and CLI flag-injection guards.
