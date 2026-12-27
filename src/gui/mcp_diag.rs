@@ -82,6 +82,7 @@ impl CamoufoxApp {
 
     fn render_mcp_config_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let binary_path = std::env::current_exe()
+            .map(crate::config::normalize_windows_verbatim_path)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "camoufox-manager".to_string());
         let data_dir = self.state.paths.data_dir.to_string_lossy().into_owned();

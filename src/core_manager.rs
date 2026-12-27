@@ -1132,7 +1132,7 @@ async fn run_install_core_task(
 
         // Atomic promotion into versioned sibling directory (never overwrite live binaries in place).
         if final_for_extract.exists() {
-            let old_backup = final_for_extract.with_extension("old");
+            let old_backup = sibling_old_dir(&final_for_extract);
             if old_backup.exists() {
                 let _ = fs::remove_dir_all(&old_backup);
             }
@@ -1672,6 +1672,17 @@ fn ensure_executable_perms(binary: &Path) -> AppResult<()> {
     Ok(())
 }
 
+/// Build `<dir>.old` as a sibling path without truncating dotted version segments
+/// (unlike `Path::with_extension("old")`, which turns `136.0.7103.48` into `136.0.7103.old`).
+fn sibling_old_dir(dir: &Path) -> PathBuf {
+    let mut os_name = dir
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("core"));
+    os_name.push(".old");
+    dir.with_file_name(os_name)
+}
+
 fn sanitize_version_dir(version: &str) -> AppResult<String> {
     let trimmed = version.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -2185,5 +2196,17 @@ mod tests {
             .get_core_version(EngineType::Chromium, "136.0.0.0")
             .expect("query")
             .is_none());
+    }
+
+    #[test]
+    fn sibling_old_dir_preserves_full_dotted_version_name() {
+        assert_eq!(
+            sibling_old_dir(Path::new("cores/chromium/136.0.7103.48")),
+            PathBuf::from("cores/chromium/136.0.7103.48.old")
+        );
+        assert_eq!(
+            sibling_old_dir(Path::new("cores/camoucat/159.0-beta.48")),
+            PathBuf::from("cores/camoucat/159.0-beta.48.old")
+        );
     }
 }

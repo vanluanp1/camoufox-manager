@@ -51,7 +51,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   * Enforced strict 32-bit `i32` bounds on `CAMOU_PREFS_*` integers (`CamoucatEngine::validate_camou_prefs` -> `fingerprint::validate_camou_prefs`), strict bracketed IPv6 + explicit `:port` + bulk deduplication in `proxy_checker.rs` and `add_proxies`.
   * Fixed Windows GitHub release matcher excluding `darwin`/`macos` tokens and `extract_tar_safe` preserving validated internal relative symlinks on Unix.
   * Fixed Camoucat BiDi sync restart via W3C `session.end` + awaited worker teardown + `connected_slaves.is_empty()` failure guard + `started_at`-keyed `action_registry`, and added Chromium Master Back/Forward (`Page.getNavigationHistory`).
-  * Preserved and re-discovered local host `core_versions` on `RestoreMode::Full` while pruning missing foreign cores (full offline test suite: **89/89 passing**).
+  * Preserved and re-discovered local host `core_versions` on `RestoreMode::Full` while pruning missing foreign cores (full offline test suite: **89/89 passing** on Linux, **90/90 passing** on Windows).
+* **Windows QA & Build/Runtime Hardening (`fix/windows-qa`):**
+  * Fixed GNU `windres` resource compilation in `build.rs` when building inside Windows paths containing spaces (`write_resource_file` + manifest-relative `windres --use-temp-file -I.`), keeping MSVC CI untouched.
+  * Stripped Windows `\\?\` verbatim prefixes (`normalize_windows_verbatim_path` in `src/config.rs`) after `fs::canonicalize()` for `< 248`-char paths so `--user-data-dir`, `-profile`, `GET /api/diagnostics`, and MCP JSON configs emit clean `C:\...` paths; added Windows `platformdirs` Camoucat cache fallback.
+  * Added graceful `WM_CLOSE` top-level window shutdown pass (up to `1500ms`) before `TerminateJobObject` escalation in `src/process.rs`, case-insensitive `CAMOU_CONFIG_*`/`CAMOU_PREFS_*` env scrubbing, and Windows Job Object + exit watcher unit tests.
+  * Hardened `src/window_tiler/windows.rs` to filter out `WS_EX_TOOLWINDOW` and zero-area helper windows, rank main browser windows by title + area (`select_best_hwnd`), and only call `ShowWindow(SW_RESTORE)` when minimized or maximized (`IsIconic` / `IsZoomed`).
+  * Fixed `src/core_manager.rs` sibling `.old` backup naming (`sibling_old_dir`) so dotted versions (e.g., `136.0.7103.48`) do not truncate to `136.0.7103.old`, and cleaned up temporary SQLite `-wal`/`-shm` sidecars on Windows during backup restore (`Database::list_all_settings` + `remove_sqlite_temp_files`).
 
 ### Database Migrations
 * `migrations/0001_init.sql` (`PRAGMA user_version = 1`): Initial schema (`profiles`, `proxies`, `core_versions`, `settings`, `backup_history`) using portable relative paths.

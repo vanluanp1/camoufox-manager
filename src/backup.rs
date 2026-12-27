@@ -1036,7 +1036,8 @@ fn restore_full_blocking(
         let src_proxies = src_db.list_proxies()?;
         let src_cores = src_db.list_core_versions(None)?;
         let src_backups = src_db.list_backups()?;
-        let src_settings = read_all_settings_from_sqlite(&tmp_db_path)?;
+        let src_settings = src_db.list_all_settings()?;
+        drop(src_db);
         Ok((
             src_profiles,
             src_proxies,
@@ -1045,7 +1046,7 @@ fn restore_full_blocking(
             src_settings,
         ))
     })();
-    let _ = fs::remove_file(&tmp_db_path);
+    remove_sqlite_temp_files(&tmp_db_path);
     let (src_profiles, src_proxies, src_cores, src_backups, src_settings) = restored_data?;
 
     // Create automatic pre-restore safety snapshot of the live manager.db via VACUUM INTO.
@@ -1319,12 +1320,14 @@ fn load_export_bundle_from_archive(
         std::io::copy(&mut entry, &mut out)?;
         out.flush()?;
         let src_db = Database::open(&tmp_db_path)?;
-        Ok(ProfilesExportBundle {
+        let bundle = ProfilesExportBundle {
             profiles: src_db.list_profiles(None)?,
             proxies: src_db.list_proxies()?,
-        })
+        };
+        drop(src_db);
+        Ok(bundle)
     })();
-    let _ = fs::remove_file(&tmp_db_path);
+    remove_sqlite_temp_files(&tmp_db_path);
     res
 }
 
@@ -1383,17 +1386,13 @@ fn core_binary_exists_on_host(paths: &AppPaths, core: &crate::models::CoreVersio
         .is_file()
 }
 
-fn read_all_settings_from_sqlite(db_path: &Path) -> AppResult<Vec<(String, String)>> {
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+fn remove_sqlite_temp_files(db_path: &Path) {
+    let _ = fs::remove_file(db_path);
+    for suffix in ["-wal", "-shm"] {
+        let mut os_path = db_path.as_os_str().to_os_string();
+        os_path.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(os_path));
     }
-    Ok(out)
 }
 
 // ============================================================================
@@ -2428,6 +2427,18 @@ mod tests {
         assert_eq!(fetched.proxy_id.as_deref(), Some(proxy.id.as_str()));
         let prefs_text = fs::read_to_string(profile_dir.join("prefs.js")).expect("read prefs");
         assert!(prefs_text.contains("user_pref"));
+
+        // Verify no temporary SQLite files or WAL/SHM sidecars were left behind in backups_dir.
+        let stray_temp: Vec<String> = fs::read_dir(&state.paths.backups_dir)
+            .expect("read backups_dir")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with(".restore-db-") || name.starts_with(".merge-db-"))
+            .collect();
+        assert!(
+            stray_temp.is_empty(),
+            "stray temp sqlite/WAL files left in backups_dir: {stray_temp:?}"
+        );
     }
 
     #[tokio::test]

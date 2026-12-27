@@ -671,6 +671,7 @@ async fn get_mcp_config(
 ) -> AppResult<Json<Value>> {
     let settings = state.db.get_app_settings()?;
     let binary_path = std::env::current_exe()
+        .map(crate::config::normalize_windows_verbatim_path)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "camoufox-manager".to_string());
 

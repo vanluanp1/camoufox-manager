@@ -59,7 +59,8 @@ impl AppPaths {
         }
 
         if let Ok(exe_path) = std::env::current_exe() {
-            let resolved_exe = fs::canonicalize(&exe_path).unwrap_or(exe_path);
+            let resolved_exe =
+                normalize_windows_verbatim_path(fs::canonicalize(&exe_path).unwrap_or(exe_path));
             if let Some(root_dir) = resolve_root_from_exe(&resolved_exe) {
                 return Ok(Self::from_root(root_dir));
             }
@@ -77,6 +78,8 @@ impl AppPaths {
 
     /// Construct paths with an explicit `root_dir` and `data_dir`.
     pub fn from_data_dir(root_dir: PathBuf, data_dir: PathBuf) -> Self {
+        let root_dir = normalize_windows_verbatim_path(root_dir);
+        let data_dir = normalize_windows_verbatim_path(data_dir);
         let db_path = data_dir.join("manager.db");
         let profiles_dir = data_dir.join("profiles");
         let cores_dir = data_dir.join("cores");
@@ -208,6 +211,33 @@ pub(crate) fn resolve_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
     Some(exe_dir.to_path_buf())
 }
 
+/// Strip Windows `\\?\` verbatim prefixes produced by `fs::canonicalize()` for normal
+/// `< 248`-char drive and UNC paths so browser CLI flags (`--user-data-dir`, `-profile`),
+/// working directories, and copied MCP JSON configs remain clean and compatible.
+pub fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        let candidate = format!(r"\\{unc_rest}");
+        if candidate.len() < 248 {
+            return PathBuf::from(candidate);
+        }
+        return path;
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && stripped.len() < 248
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
 fn is_system_bin_dir(dir: &Path) -> bool {
     matches!(
         dir.to_str(),
@@ -303,9 +333,20 @@ fn find_first_mmdb(dir: &Path) -> Option<PathBuf> {
 
 fn detect_system_camoucat_cache() -> Option<PathBuf> {
     let base = BaseDirs::new()?;
-    let candidate = base.cache_dir().join("camoucat");
-    if candidate.is_dir() {
-        Some(candidate)
+    let cache = base.cache_dir();
+    let direct = cache.join("camoucat");
+    if direct.join("browsers").is_dir() {
+        return Some(direct);
+    }
+    #[cfg(windows)]
+    {
+        let platformdirs_win = direct.join("camoucat").join("Cache");
+        if platformdirs_win.join("browsers").is_dir() {
+            return Some(platformdirs_win);
+        }
+    }
+    if direct.is_dir() {
+        Some(direct)
     } else {
         None
     }
@@ -611,6 +652,55 @@ mod tests {
         assert_eq!(
             resolve_root_from_exe(Path::new("/usr/local/bin/camoufox-manager")),
             None
+        );
+    }
+
+    #[test]
+    fn normalize_windows_verbatim_path_strips_short_drive_and_unc_prefixes() {
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(
+                r"\\?\C:\Users\alice\camoufox-manager\data"
+            )),
+            PathBuf::from(r"C:\Users\alice\camoufox-manager\data")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(r"\\?\UNC\fileserver\share\camoufox")),
+            PathBuf::from(r"\\fileserver\share\camoufox")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(r"D:\portable\camoufox")),
+            PathBuf::from(r"D:\portable\camoufox")
+        );
+
+        // Paths at or above MAX_PATH safety threshold must keep `\\?\`.
+        let long_verbatim = format!(r"\\?\C:\{}\data", "a".repeat(250));
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(&long_verbatim)),
+            PathBuf::from(&long_verbatim)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_root_from_exe_handles_windows_paths() {
+        let release_exe = Path::new(r"C:\Users\alice\camoufox-manager\target\release\camoufox.exe");
+        assert_eq!(
+            resolve_root_from_exe(release_exe),
+            Some(PathBuf::from(r"C:\Users\alice\camoufox-manager"))
+        );
+
+        let triple_exe = Path::new(
+            r"C:\Users\alice\camoufox-manager\target\x86_64-pc-windows-msvc\release\camoufox.exe",
+        );
+        assert_eq!(
+            resolve_root_from_exe(triple_exe),
+            Some(PathBuf::from(r"C:\Users\alice\camoufox-manager"))
+        );
+
+        let portable_exe = Path::new(r"D:\Tools\camoufox-manager\camoufox-manager.exe");
+        assert_eq!(
+            resolve_root_from_exe(portable_exe),
+            Some(PathBuf::from(r"D:\Tools\camoufox-manager"))
         );
     }
 }

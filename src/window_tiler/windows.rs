@@ -6,8 +6,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, ShowWindow,
-    GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
+    EnumWindows, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 
 use crate::error::{AppError, AppResult};
@@ -154,8 +155,24 @@ unsafe extern "system" fn enum_monitor_proc(
     TRUE
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowCandidate {
+    hwnd: usize,
+    has_title: bool,
+    area: u64,
+}
+
 struct EnumWindowsCollector {
-    pid_to_hwnds: HashMap<u32, Vec<usize>>,
+    pid_to_hwnds: HashMap<u32, Vec<WindowCandidate>>,
+}
+
+/// Choose the primary browser window among candidates belonging to a profile's process tree,
+/// preferring titled main windows and larger client/frame areas over small helper windows.
+fn select_best_hwnd(candidates: &[WindowCandidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .max_by_key(|c| (c.has_title, c.area))
+        .map(|c| c.hwnd)
 }
 
 #[deny(unsafe_op_in_unsafe_fn)]
@@ -164,7 +181,8 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return TRUE;
     }
 
-    // SAFETY: `IsWindowVisible` and `GetWindow` accept any valid `HWND` provided by `EnumWindows`.
+    // SAFETY: `IsWindowVisible`, `GetWindow`, `GetWindowLongW`, `IsIconic`, `GetWindowRect`, and
+    // `GetWindowTextLengthW` accept any valid `HWND` provided by `EnumWindows`.
     let visible = unsafe { IsWindowVisible(hwnd) };
     if visible == 0 {
         return TRUE;
@@ -173,6 +191,34 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if !owner.is_null() {
         return TRUE;
     }
+
+    // Skip floating tool/helper windows (WS_EX_TOOLWINDOW) created by Chromium/Firefox.
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+        return TRUE;
+    }
+
+    let iconic = unsafe { IsIconic(hwnd) } != 0;
+    let mut rect: RECT = unsafe { core::mem::zeroed() };
+    let has_rect = unsafe { GetWindowRect(hwnd, &mut rect) } != 0;
+    let width = if has_rect {
+        u64::try_from(rect.right.saturating_sub(rect.left)).unwrap_or(0)
+    } else {
+        0
+    };
+    let height = if has_rect {
+        u64::try_from(rect.bottom.saturating_sub(rect.top)).unwrap_or(0)
+    } else {
+        0
+    };
+    let area = width.saturating_mul(height);
+
+    // Ignore invisible 0x0 helper/message windows unless minimized (`IsIconic`).
+    if !iconic && area == 0 {
+        return TRUE;
+    }
+
+    let has_title = unsafe { GetWindowTextLengthW(hwnd) } > 0;
 
     let mut pid: u32 = 0;
     // SAFETY: `pid` is a valid mutable stack pointer for `GetWindowThreadProcessId`.
@@ -187,7 +233,11 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             .pid_to_hwnds
             .entry(pid)
             .or_default()
-            .push(hwnd as usize);
+            .push(WindowCandidate {
+                hwnd: hwnd as usize,
+                has_title,
+                area,
+            });
     }
 
     TRUE
@@ -214,22 +264,25 @@ fn arrange_win32_windows(pairs: &[(WindowTarget, WindowRect)]) -> ArrangeWindows
             .into_iter()
             .collect();
 
-        let mut matched_hwnds: Vec<usize> = Vec::new();
+        let mut matched: Vec<WindowCandidate> = Vec::new();
         for pid in &tree_pids {
             if let Some(hwnds) = collector.pid_to_hwnds.get(pid) {
-                matched_hwnds.extend(hwnds.iter().copied());
+                matched.extend(hwnds.iter().copied());
             }
         }
 
-        if let Some(&raw_hwnd) = matched_hwnds.first() {
+        if let Some(raw_hwnd) = select_best_hwnd(&matched) {
             let hwnd = raw_hwnd as HWND;
             let width = i32::try_from(rect.width).unwrap_or(800);
             let height = i32::try_from(rect.height).unwrap_or(600);
 
             // SAFETY: `hwnd` was freshly discovered by `EnumWindows` for this browser process.
-            // `ShowWindow(SW_RESTORE)` un-maximizes/un-minimizes before `SetWindowPos`.
+            // Only call `ShowWindow(SW_RESTORE)` when minimized or maximized so normal windows
+            // are repositioned cleanly without unnecessarily stealing foreground focus.
             let positioned = unsafe {
-                ShowWindow(hwnd, SW_RESTORE);
+                if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
                 SetWindowPos(
                     hwnd,
                     core::ptr::null_mut(),
@@ -255,5 +308,47 @@ fn arrange_win32_windows(pairs: &[(WindowTarget, WindowRect)]) -> ArrangeWindows
         arranged,
         failed,
         warning: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_best_hwnd_prefers_titled_main_window_over_untitled_or_small_helpers() {
+        assert_eq!(select_best_hwnd(&[]), None);
+
+        let candidates = vec![
+            WindowCandidate {
+                hwnd: 101,
+                has_title: false,
+                area: 1920 * 1080,
+            },
+            WindowCandidate {
+                hwnd: 202,
+                has_title: true,
+                area: 400 * 300,
+            },
+            WindowCandidate {
+                hwnd: 303,
+                has_title: true,
+                area: 1280 * 720,
+            },
+        ];
+        assert_eq!(select_best_hwnd(&candidates), Some(303));
+    }
+
+    #[tokio::test]
+    async fn windows_tiler_lists_at_least_one_primary_monitor() {
+        let tiler = WindowsWindowTiler::new();
+        assert_eq!(tiler.desktop_environment(), "Windows (Win32)");
+        assert!(tiler.is_supported());
+        assert!(tiler.warning_message().is_none());
+
+        let monitors = tiler.list_monitors().await.expect("list monitors");
+        assert!(!monitors.is_empty());
+        assert!(monitors.iter().any(|m| m.is_primary));
+        assert!(monitors[0].width > 0 && monitors[0].height > 0);
     }
 }

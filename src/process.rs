@@ -3,17 +3,13 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::{redact_secrets, AppState, ProcessHandle};
 use crate::error::{AppError, AppResult};
 use crate::LaunchSpec;
 
-#[cfg(unix)]
 const GRACEFUL_TERM_TIMEOUT: Duration = Duration::from_millis(1500);
-#[cfg(unix)]
 const TERM_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_STDERR_LINE_BYTES: usize = 512;
@@ -69,19 +65,81 @@ struct ChildState {
 
 #[cfg(windows)]
 mod win_job {
+    use std::collections::HashSet;
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, BOOL, HANDLE, HWND, LPARAM, TRUE,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
+        WM_CLOSE,
+    };
 
     use crate::error::{AppError, AppResult};
+
+    struct CloseTargets {
+        pids: HashSet<u32>,
+        posted: usize,
+    }
+
+    #[deny(unsafe_op_in_unsafe_fn)]
+    unsafe extern "system" fn enum_close_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if lparam == 0 || hwnd.is_null() {
+            return TRUE;
+        }
+        // SAFETY: `IsWindowVisible` and `GetWindow` accept any valid `HWND` from `EnumWindows`.
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return TRUE;
+        }
+        if !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
+            return TRUE;
+        }
+
+        let mut pid: u32 = 0;
+        // SAFETY: `pid` is a valid mutable pointer for `GetWindowThreadProcessId`.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+
+        // SAFETY: `lparam` is the valid `&mut CloseTargets` pointer passed to `EnumWindows`.
+        let targets = unsafe { &mut *(lparam as *mut CloseTargets) };
+        if pid > 0 && targets.pids.contains(&pid) {
+            // SAFETY: Posting `WM_CLOSE` is asynchronous and safe for any top-level window.
+            if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+                targets.posted += 1;
+            }
+        }
+        TRUE
+    }
+
+    /// Post `WM_CLOSE` to visible top-level unowned windows belonging to `pids` so browsers flush
+    /// cookies, preferences, and SQLite WAL cleanly before falling back to `TerminateJobObject`.
+    pub(super) fn post_wm_close_to_pids(pids: &[u32]) -> usize {
+        let mut targets = CloseTargets {
+            pids: pids.iter().copied().collect(),
+            posted: 0,
+        };
+        if targets.pids.is_empty() {
+            return 0;
+        }
+        // SAFETY: `targets` outlives the synchronous `EnumWindows` callback on this thread.
+        unsafe {
+            EnumWindows(
+                Some(enum_close_proc),
+                (&mut targets as *mut CloseTargets) as LPARAM,
+            );
+        }
+        targets.posted
+    }
 
     /// RAII wrapper around a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
     /// Stored as `usize` so the wrapper is safely `Send + Sync` (Win32 kernel handles are process-global).
@@ -351,9 +409,11 @@ impl ManagedProcess {
             }
         }
 
-        // Prevent stale CAMOU_CONFIG_* or CAMOU_PREFS_* vars from bleeding in from the parent env.
+        // Prevent stale CAMOU_CONFIG_* or CAMOU_PREFS_* vars from bleeding in from the parent env
+        // (case-insensitive check for Windows environment variable semantics).
         for (key, _) in std::env::vars() {
-            if key.starts_with("CAMOU_CONFIG_") || key.starts_with("CAMOU_PREFS_") {
+            let upper = key.to_ascii_uppercase();
+            if upper.starts_with("CAMOU_CONFIG_") || upper.starts_with("CAMOU_PREFS_") {
                 cmd.env_remove(&key);
             }
         }
@@ -538,6 +598,45 @@ impl ProcessHandle for ManagedProcess {
 
         #[cfg(windows)]
         {
+            // Try graceful WM_CLOSE on top-level windows first so browsers flush cookies & prefs
+            // cleanly (avoiding Chromium's "Restore pages?" crash bar), then escalate to Job kill.
+            let tree_pids = self.job_process_ids();
+            let posted = win_job::post_wm_close_to_pids(&tree_pids);
+            if posted > 0 {
+                let deadline = Instant::now() + GRACEFUL_TERM_TIMEOUT;
+                loop {
+                    match guard.child.try_wait() {
+                        Ok(Some(status)) => {
+                            if let Some(job) = &self.job {
+                                let _ = job.terminate_all();
+                            }
+                            guard.exited = true;
+                            unregister_process(self.pid);
+                            tracing::info!(
+                                pid = self.pid,
+                                status = %status,
+                                "Windows browser exited gracefully after WM_CLOSE"
+                            );
+                            return Ok(());
+                        }
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            thread::sleep(TERM_POLL_INTERVAL);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                pid = self.pid,
+                                error = %err,
+                                "try_wait failed during graceful Windows shutdown"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+
             if let Some(job) = &self.job {
                 if let Err(err) = job.terminate_all() {
                     tracing::warn!(
@@ -724,26 +823,26 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use tempfile::TempDir;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use crate::config::{AppPaths, ProxyRelayHandle, RunningProfileEntry};
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use crate::db::Database;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use crate::models::{now_rfc3339, EngineType, Proxy, ProxyProtocol, RelayDiag};
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     struct MockRelay {
         port: u16,
         stopped: Arc<AtomicBool>,
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     impl ProxyRelayHandle for MockRelay {
         fn listen_port(&self) -> u16 {
             self.port
@@ -767,6 +866,17 @@ mod tests {
 
         fn shutdown(&self) {
             self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_ping_spec(count: &str) -> LaunchSpec {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        LaunchSpec {
+            executable: PathBuf::from(sys_root).join("System32").join("ping.exe"),
+            args: vec!["-n".to_string(), count.to_string(), "127.0.0.1".to_string()],
+            env: HashMap::new(),
+            working_dir: None,
         }
     }
 
@@ -871,5 +981,77 @@ mod tests {
         let clipped = truncate_utf8(text, 8);
         assert!(clipped.len() <= 8);
         assert!(text.starts_with(clipped));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spawn_attaches_job_object_and_terminates_cleanly() {
+        let spec = windows_ping_spec("30");
+        let proc = spawn_from_spec(&spec, Some("camou-prof-win-test")).expect("spawn ping");
+        assert!(proc.pid() > 0);
+        assert!(proc.is_alive());
+        assert_eq!(proc.app_class(), Some("camou-prof-win-test"));
+        assert!(
+            proc.job_handle().is_some(),
+            "expected Win32 Job Object to be attached"
+        );
+
+        let pids = process_tree_pids(proc.pid());
+        assert!(pids.contains(&proc.pid()));
+
+        proc.terminate().expect("terminate");
+        assert!(!proc.is_alive());
+        // Calling terminate twice is a safe idempotent no-op.
+        proc.terminate().expect("idempotent terminate");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_exit_watcher_cleans_running_profile_and_stops_relay() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = AppPaths::from_root(tmp.path().to_path_buf());
+        let db = Database::open_in_memory().expect("db");
+        let state = Arc::new(AppState::from_parts(paths, db, "tok".to_string()));
+
+        let spec = windows_ping_spec("1");
+        let proc = spawn_from_spec(&spec, Some("camou-prof-win-watch")).expect("spawn");
+        let relay_stopped = Arc::new(AtomicBool::new(false));
+        let mock_relay: Arc<dyn ProxyRelayHandle> = Arc::new(MockRelay {
+            port: 45124,
+            stopped: Arc::clone(&relay_stopped),
+        });
+
+        {
+            let mut running = state.running_profiles.write().await;
+            running.insert(
+                "prof-win-1".to_string(),
+                RunningProfileEntry {
+                    profile_id: "prof-win-1".to_string(),
+                    profile_name: "Win Watch Test".to_string(),
+                    engine: EngineType::Camoucat,
+                    core_version: "159.0".to_string(),
+                    window_class: "camou-prof-win-watch".to_string(),
+                    debug_port: None,
+                    ws_endpoint: None,
+                    relay_port: Some(45124),
+                    started_at: now_rfc3339(),
+                    handle: Arc::clone(&proc) as Arc<dyn ProcessHandle>,
+                },
+            );
+        }
+        {
+            let mut relays = state.proxy_relays.write().await;
+            relays.insert("prof-win-1".to_string(), mock_relay);
+        }
+
+        let watcher = spawn_exit_watcher(Arc::clone(&state), "prof-win-1".to_string(), proc);
+        tokio::time::timeout(Duration::from_secs(6), watcher)
+            .await
+            .expect("watcher completes")
+            .expect("watcher join");
+
+        assert!(state.running_profiles.read().await.is_empty());
+        assert!(state.proxy_relays.read().await.is_empty());
+        assert!(relay_stopped.load(Ordering::SeqCst));
     }
 }

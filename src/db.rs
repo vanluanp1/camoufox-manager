@@ -593,6 +593,19 @@ impl Database {
         Ok(value)
     }
 
+    pub fn list_all_settings(&self) -> AppResult<Vec<(String, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn set_setting_raw(&self, key: &str, value: &str) -> AppResult<()> {
         let conn = self.lock()?;
         let now = now_rfc3339();
