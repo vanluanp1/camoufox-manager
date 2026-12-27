@@ -123,8 +123,12 @@ pub fn build_font_definitions() -> FontDefinitions {
 }
 
 /// Apply the Dark Slate visual theme, spacing, typography, and embedded Vietnamese fonts.
+/// Pins `ThemePreference::Dark` and populates both `Theme::Dark` and `Theme::Light` styles so
+/// Windows/Linux OS Light Mode can never revert `TextEdit`, `ComboBox`, or `Checkbox` widgets to
+/// white-on-dark light visuals.
 pub fn apply_dark_slate_theme(ctx: &egui::Context) {
     ctx.set_fonts(build_font_definitions());
+    ctx.set_theme(egui::Theme::Dark);
 
     let mut visuals = Visuals::dark();
     visuals.dark_mode = true;
@@ -193,9 +197,8 @@ pub fn apply_dark_slate_theme(ctx: &egui::Context) {
     visuals.slider_trailing_fill = true;
     visuals.interact_cursor = Some(CursorIcon::PointingHand);
 
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.window_margin = Margin::same(16);
@@ -222,7 +225,8 @@ pub fn apply_dark_slate_theme(ctx: &egui::Context) {
     );
     style.text_styles = text_styles;
 
-    ctx.set_style(style);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
 }
 
 // ============================================================================
@@ -641,6 +645,25 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn apply_dark_slate_theme_pins_dark_visuals_for_both_os_themes() {
+        let ctx = egui::Context::default();
+        apply_dark_slate_theme(&ctx);
+        assert_eq!(
+            ctx.options(|o| o.theme_preference),
+            egui::ThemePreference::Dark
+        );
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.extreme_bg_color,
+            BG_INPUT
+        );
+        assert_eq!(
+            ctx.style_of(egui::Theme::Light).visuals.extreme_bg_color,
+            BG_INPUT
+        );
+        assert!(ctx.style_of(egui::Theme::Light).visuals.dark_mode);
     }
 
     fn parse_ttf_cmap_codepoints(ttf: &[u8]) -> std::collections::HashSet<u32> {

@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-27
 
 ### Added
 * **Dual-Engine Profile Manager (Pure Rust, Single Binary):**
@@ -58,6 +58,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   * Added graceful `WM_CLOSE` top-level window shutdown pass (up to `1500ms`) before `TerminateJobObject` escalation in `src/process.rs`, case-insensitive `CAMOU_CONFIG_*`/`CAMOU_PREFS_*` env scrubbing, and Windows Job Object + exit watcher unit tests.
   * Hardened `src/window_tiler/windows.rs` to filter out `WS_EX_TOOLWINDOW` and zero-area helper windows, rank main browser windows by title + area (`select_best_hwnd`), and only call `ShowWindow(SW_RESTORE)` when minimized or maximized (`IsIconic` / `IsZoomed`).
   * Fixed `src/core_manager.rs` sibling `.old` backup naming (`sibling_old_dir`) so dotted versions (e.g., `136.0.7103.48`) do not truncate to `136.0.7103.old`, and cleaned up temporary SQLite `-wal`/`-shm` sidecars on Windows during backup restore (`Database::list_all_settings` + `remove_sqlite_temp_files`).
+  * Pinned `ThemePreference::Dark` and populated both `Theme::Dark` and `Theme::Light` styles in `src/gui/theme.rs` so Windows Light Mode no longer overrides `TextEdit`, `ComboBox`, or `Checkbox` widgets to white-on-dark light visuals (verified with `apply_dark_slate_theme_pins_dark_visuals_for_both_os_themes`; **91/91** tests passing on Windows).
 
 ### Database Migrations
 * `migrations/0001_init.sql` (`PRAGMA user_version = 1`): Initial schema (`profiles`, `proxies`, `core_versions`, `settings`, `backup_history`) using portable relative paths.
