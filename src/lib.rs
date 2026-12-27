@@ -405,12 +405,15 @@ pub mod service {
             CorePolicy::Auto => state.db.get_active_core(req.engine)?.map(|c| c.version),
         };
 
-        let mut fp = req.fingerprint.unwrap_or_else(|| {
-            fingerprint::generate_fingerprint(req.engine, os_target, active_core_ver.as_deref())
-        });
-        if let Some(chrom) = fp.chromium.as_ref() {
-            engine::validate_extra_args(&chrom.extra_args, false)?;
-        }
+        let mut fp = match req.fingerprint {
+            Some(fp) => {
+                validate_profile_fingerprint(&fp, req.engine, os_target)?;
+                fp
+            }
+            None => {
+                fingerprint::generate_fingerprint(req.engine, os_target, active_core_ver.as_deref())
+            }
+        };
         if let Some(proxy) = &attached_proxy {
             apply_proxy_geo_if_available(&mut fp, proxy);
         }
@@ -506,10 +509,7 @@ pub mod service {
         }
 
         if let Some(mut fp) = req.fingerprint {
-            fp.os = profile.os_target;
-            if let Some(chrom) = fp.chromium.as_ref() {
-                engine::validate_extra_args(&chrom.extra_args, false)?;
-            }
+            validate_profile_fingerprint(&fp, profile.engine, profile.os_target)?;
             if let Some(proxy) = &attached_proxy_for_geo {
                 apply_proxy_geo_if_available(&mut fp, proxy);
             }
@@ -764,6 +764,62 @@ pub mod service {
                 set.remove(&self.profile_id);
             }
         }
+    }
+
+    /// Validate caller-supplied `FingerprintConfig` against the profile's `engine` and `os_target`.
+    /// Prevents persisting cross-engine or cross-OS mismatched fingerprints (e.g. Windows Firefox UA on
+    /// a Linux Chromium profile) as well as reserved/debug CLI flags inside `chromium.extra_args`.
+    pub fn validate_profile_fingerprint(
+        fp: &crate::models::FingerprintConfig,
+        engine: EngineType,
+        os_target: OsTarget,
+    ) -> AppResult<()> {
+        if fp.os != os_target {
+            return Err(AppError::BadRequest(format!(
+                "fingerprint.os '{}' does not match profile os_target '{}'",
+                fp.os, os_target
+            )));
+        }
+
+        match engine {
+            EngineType::Camoucat => {
+                if fp.camoucat.is_none() || fp.chromium.is_some() {
+                    return Err(AppError::BadRequest(
+                        "camoucat profile fingerprint must contain 'camoucat' config and omit 'chromium' config"
+                            .to_string(),
+                    ));
+                }
+            }
+            EngineType::Chromium => {
+                let Some(chrom) = fp.chromium.as_ref() else {
+                    return Err(AppError::BadRequest(
+                        "chromium profile fingerprint must contain 'chromium' config and omit 'camoucat' config"
+                            .to_string(),
+                    ));
+                };
+                if fp.camoucat.is_some() {
+                    return Err(AppError::BadRequest(
+                        "chromium profile fingerprint must contain 'chromium' config and omit 'camoucat' config"
+                            .to_string(),
+                    ));
+                }
+                if !chrom.platform.trim().is_empty()
+                    && !chrom
+                        .platform
+                        .trim()
+                        .eq_ignore_ascii_case(os_target.as_str())
+                {
+                    return Err(AppError::BadRequest(format!(
+                        "chromium fingerprint platform '{}' does not match profile os_target '{}'",
+                        chrom.platform.trim(),
+                        os_target
+                    )));
+                }
+                engine::validate_extra_args(&chrom.extra_args, false)?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Validate optional `start_url` before passing to any browser CLI to block flag injection
@@ -1475,6 +1531,140 @@ mod tests {
                 .expect("lock")
                 .contains(&created.profile.id),
             "RAII LaunchGuard must release slot on launch error"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_and_update_profile_reject_mismatched_fingerprint_engine_or_os() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = crate::config::AppPaths::from_root(tmp.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let db = crate::db::Database::open_in_memory().expect("db");
+        let state = crate::config::AppState::from_parts(paths, db, "tok".to_string());
+
+        let camou_win_fp = fingerprint::generate_fingerprint(
+            EngineType::Camoucat,
+            crate::models::OsTarget::Windows,
+            None,
+        );
+        let chrom_linux_fp = fingerprint::generate_fingerprint(
+            EngineType::Chromium,
+            crate::models::OsTarget::Linux,
+            None,
+        );
+
+        // 1. create_profile rejects Camoucat/Windows fingerprint on Chromium/Linux profile
+        let err = service::create_profile(
+            &state,
+            crate::models::CreateProfileReq {
+                name: "Bad Cross Engine".to_string(),
+                engine: EngineType::Chromium,
+                os_target: Some(crate::models::OsTarget::Linux),
+                core_policy: None,
+                pinned_core_version: None,
+                fingerprint: Some(camou_win_fp.clone()),
+                proxy_id: None,
+                group_name: None,
+                tags: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect_err("mismatched engine/os fp must be rejected");
+        assert!(matches!(err, crate::error::AppError::BadRequest(_)));
+
+        // 2. create_profile rejects mismatched Chromium fingerprint on Camoucat/Linux profile
+        let err = service::create_profile(
+            &state,
+            crate::models::CreateProfileReq {
+                name: "Bad Engine Same OS".to_string(),
+                engine: EngineType::Camoucat,
+                os_target: Some(crate::models::OsTarget::Linux),
+                core_policy: None,
+                pinned_core_version: None,
+                fingerprint: Some(chrom_linux_fp.clone()),
+                proxy_id: None,
+                group_name: None,
+                tags: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect_err("chromium fp on camoucat profile must be rejected");
+        assert!(matches!(err, crate::error::AppError::BadRequest(_)));
+
+        // 3. create_profile accepts matching Chromium/Linux fingerprint
+        let created = service::create_profile(
+            &state,
+            crate::models::CreateProfileReq {
+                name: "Good Chromium Linux".to_string(),
+                engine: EngineType::Chromium,
+                os_target: Some(crate::models::OsTarget::Linux),
+                core_policy: None,
+                pinned_core_version: None,
+                fingerprint: Some(chrom_linux_fp.clone()),
+                proxy_id: None,
+                group_name: None,
+                tags: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect("matching fp should succeed");
+        assert_eq!(
+            created.profile.fingerprint.os,
+            crate::models::OsTarget::Linux
+        );
+
+        // 4. update_profile rejects Windows fingerprint when switching to Windows with Camoucat fp
+        let err = service::update_profile(
+            &state,
+            &created.profile.id,
+            crate::models::UpdateProfileReq {
+                os_target: Some(crate::models::OsTarget::Windows),
+                fingerprint: Some(camou_win_fp),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("camoucat fp on chromium profile update must be rejected");
+        assert!(matches!(err, crate::error::AppError::BadRequest(_)));
+
+        // 5. update_profile rejects Linux fingerprint when os_target switches to Windows
+        let err = service::update_profile(
+            &state,
+            &created.profile.id,
+            crate::models::UpdateProfileReq {
+                os_target: Some(crate::models::OsTarget::Windows),
+                fingerprint: Some(chrom_linux_fp),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("stale Linux fp on Windows os_target update must be rejected");
+        assert!(matches!(err, crate::error::AppError::BadRequest(_)));
+
+        // 6. update_profile accepts coherent Windows Chromium fingerprint
+        let chrom_win_fp = fingerprint::generate_fingerprint(
+            EngineType::Chromium,
+            crate::models::OsTarget::Windows,
+            None,
+        );
+        let updated = service::update_profile(
+            &state,
+            &created.profile.id,
+            crate::models::UpdateProfileReq {
+                os_target: Some(crate::models::OsTarget::Windows),
+                fingerprint: Some(chrom_win_fp),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("matching updated fp should succeed");
+        assert_eq!(updated.profile.os_target, crate::models::OsTarget::Windows);
+        assert_eq!(
+            updated.profile.fingerprint.os,
+            crate::models::OsTarget::Windows
         );
     }
 }

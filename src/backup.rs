@@ -22,7 +22,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::config::{AppPaths, AppState};
-use crate::db::Database;
+use crate::db::{Database, FullRestorePlan};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     now_rfc3339, BackupInfo, BackupManifest, BackupMode, CookieItem, CreateBackupReq, EngineType,
@@ -1082,48 +1082,28 @@ fn restore_full_blocking(
         return Err(err);
     }
 
-    // Synchronize live Database handle cleanly (safe on both Linux & Windows without fighting WAL locks).
+    // Synchronize live Database handle atomically inside a single SQLite transaction
+    // so any mid-restore FK/constraint failure rolls back completely without wiping live data.
     let db_sync_res = (|| -> AppResult<()> {
-        let existing_profiles = db.list_profiles(None)?;
-        let existing_profile_ids: Vec<String> =
-            existing_profiles.iter().map(|p| p.id.clone()).collect();
-        if !existing_profile_ids.is_empty() {
-            db.bulk_delete_profiles(&existing_profile_ids)?;
-        }
-
-        for proxy in db.list_proxies()? {
-            db.delete_proxy(&proxy.id)?;
-        }
-
-        // Preserve valid local host browser cores and drop stale/missing core rows rather than
-        // wiping host cores with foreign-OS or empty backup `core_versions`.
         let mut active_by_engine: HashMap<EngineType, String> = HashMap::new();
+        let mut delete_cores: Vec<(EngineType, String)> = Vec::new();
         for core in db.list_core_versions(None)? {
             if core_binary_exists_on_host(paths, &core) {
                 if core.is_active {
                     active_by_engine.insert(core.engine, core.version.clone());
                 }
             } else {
-                let _ = db.delete_core_version(core.engine, &core.version)?;
+                delete_cores.push((core.engine, core.version));
             }
         }
 
-        if !src_proxies.is_empty() {
-            db.create_proxies_batch(&src_proxies)?;
-        }
-
-        for profile in &src_profiles {
-            db.create_profile(profile)?;
-        }
-
+        let mut upsert_cores = Vec::new();
+        let mut activate_cores: Vec<(EngineType, String)> = Vec::new();
         for core in &src_cores {
             if core_binary_exists_on_host(paths, core) {
-                // Never insert a second `is_active = 1` row via upsert; let `set_active_core` own activation.
-                let mut normalized_core = core.clone();
-                normalized_core.is_active = false;
-                db.upsert_core_version(&normalized_core)?;
+                upsert_cores.push(core.clone());
                 if core.is_active && !active_by_engine.contains_key(&core.engine) {
-                    let _ = db.set_active_core(core.engine, &core.version)?;
+                    activate_cores.push((core.engine, core.version.clone()));
                     active_by_engine.insert(core.engine, core.version.clone());
                 }
             } else {
@@ -1136,30 +1116,38 @@ fn restore_full_blocking(
             }
         }
 
-        for (key, val) in &src_settings {
-            if cross_os_migration && is_host_core_cache_setting_key(key) {
-                continue;
-            }
-            db.set_setting_raw(key, val)?;
-        }
-        if cross_os_migration {
-            for cache_key in [
+        let upsert_settings: Vec<(String, String)> = src_settings
+            .into_iter()
+            .filter(|(key, _)| !(cross_os_migration && is_host_core_cache_setting_key(key)))
+            .collect();
+
+        let delete_settings: Vec<String> = if cross_os_migration {
+            [
                 "core_remote_camoucat",
                 "core_remote_chromium",
                 "core_etag_camoucat",
                 "core_etag_chromium",
                 "core_last_checked_at",
-            ] {
-                let _ = db.delete_setting_raw(cache_key);
-            }
-        }
+            ]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect()
+        } else {
+            Vec::new()
+        };
 
-        for bak in &src_backups {
-            if db.get_backup_by_filename(&bak.filename)?.is_none() {
-                let _ = db.insert_backup(bak);
-            }
-        }
+        let plan = FullRestorePlan {
+            proxies: src_proxies.clone(),
+            profiles: src_profiles.clone(),
+            delete_cores,
+            upsert_cores,
+            activate_cores,
+            upsert_settings,
+            delete_settings,
+            insert_missing_backups: src_backups,
+        };
 
+        db.apply_full_restore_tx(&plan)?;
         db.migrate()?;
         Ok(())
     })();
@@ -3242,6 +3230,150 @@ mod tests {
                 .expect("get")
                 .is_none(),
             "cross-OS full restore must clear foreign core_etag cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_restore_rolls_back_atomically_on_dangling_proxy_fk() {
+        let (_tmp, state) = init_test_state();
+
+        // Seed 3 live profiles + 1 live proxy + live profile files.
+        let live_proxy = make_proxy();
+        state.db.create_proxy(&live_proxy).expect("create proxy");
+        let p1 = make_profile(EngineType::Camoucat, "Live-1", Some(live_proxy.id.clone()));
+        let p2 = make_profile(EngineType::Chromium, "Live-2", None);
+        let p3 = make_profile(EngineType::Camoucat, "Live-3", Some(live_proxy.id.clone()));
+        for p in [&p1, &p2, &p3] {
+            state.db.create_profile(p).expect("create live profile");
+            let dir = state
+                .paths
+                .resolve_rel(&p.user_data_rel_path)
+                .expect("resolve");
+            fs::create_dir_all(&dir).expect("mkdir");
+            fs::write(dir.join("marker.txt"), &p.name).expect("write marker");
+        }
+
+        // Build a corrupted backup snapshot containing 1 valid profile + 1 profile with a dangling proxy_id.
+        let bad_db_path = state.paths.backups_dir.join(".broken-fk-src.db");
+        {
+            let bdb = Database::open(&bad_db_path).expect("open bad db");
+            let ok_prof = make_profile(EngineType::Camoucat, "Restored-OK", None);
+            bdb.create_profile(&ok_prof).expect("insert ok_prof");
+            drop(bdb);
+
+            let bad_prof = make_profile(
+                EngineType::Chromium,
+                "Restored-BadFK",
+                Some("missing-proxy-id".to_string()),
+            );
+            let conn = Connection::open(&bad_db_path).expect("raw open");
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")
+                .expect("fk off");
+            conn.execute(
+                "INSERT INTO profiles (
+                    id, name, engine, os_target, core_policy, pinned_core_version,
+                    fingerprint_json, proxy_id, group_name, tags_json, notes,
+                    user_data_rel_path, last_launched_at, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    bad_prof.id,
+                    bad_prof.name,
+                    bad_prof.engine.as_str(),
+                    bad_prof.os_target.as_str(),
+                    bad_prof.core_policy.as_str(),
+                    bad_prof.pinned_core_version,
+                    serde_json::to_string(&bad_prof.fingerprint).expect("fp"),
+                    bad_prof.proxy_id,
+                    bad_prof.group_name,
+                    serde_json::to_string(&bad_prof.tags).expect("tags"),
+                    bad_prof.notes,
+                    bad_prof.user_data_rel_path,
+                    bad_prof.last_launched_at,
+                    bad_prof.created_at,
+                    bad_prof.updated_at,
+                ],
+            )
+            .expect("insert bad fk profile");
+        }
+
+        let bad_zip = state.paths.backups_dir.join("broken-fk-full.zip");
+        {
+            let file = File::create(&bad_zip).expect("create zip");
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let manifest = BackupManifest {
+                schema_version: BACKUP_SCHEMA_VERSION,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                source_os: OsTarget::current_host(),
+                mode: BackupMode::Full,
+                exclude_cache: true,
+                cross_os_cookies: false,
+                profile_ids: Vec::new(),
+                db_included: true,
+                created_at: now_rfc3339(),
+            };
+            zip.start_file("manifest.json", opts).expect("manifest");
+            zip.write_all(&serde_json::to_vec(&manifest).expect("json"))
+                .expect("w");
+            zip.start_file("db/manager.db", opts).expect("db");
+            zip.write_all(&fs::read(&bad_db_path).expect("read bad db"))
+                .expect("w");
+            zip.finish().expect("finish");
+        }
+        remove_sqlite_temp_files(&bad_db_path);
+
+        // Attempt full restore -> MUST fail with Database error and roll back 100% atomically!
+        let err = restore_backup(
+            &state,
+            &RestoreBackupReq {
+                filename: "broken-fk-full.zip".to_string(),
+                mode: RestoreMode::Full,
+                password: None,
+                confirm: true,
+            },
+        )
+        .await;
+        assert!(
+            matches!(err, Err(AppError::Database(_))),
+            "expected Database FK error, got: {err:?}"
+        );
+
+        // All 3 original live profiles and the live proxy MUST remain untouched.
+        let remaining_profiles = state.db.list_profiles(None).expect("list profiles");
+        let remaining_ids: HashSet<String> = remaining_profiles.into_iter().map(|p| p.id).collect();
+        assert_eq!(remaining_ids.len(), 3);
+        assert!(remaining_ids.contains(&p1.id));
+        assert!(remaining_ids.contains(&p2.id));
+        assert!(remaining_ids.contains(&p3.id));
+        assert!(state
+            .db
+            .get_proxy(&live_proxy.id)
+            .expect("get proxy")
+            .is_some());
+
+        // Original profile directories MUST be untouched and zero .restore-stage-* dirs left behind.
+        for p in [&p1, &p2, &p3] {
+            let dir = state
+                .paths
+                .resolve_rel(&p.user_data_rel_path)
+                .expect("resolve");
+            assert_eq!(
+                fs::read_to_string(dir.join("marker.txt")).expect("marker"),
+                p.name
+            );
+        }
+        let leftover_stages: Vec<_> = fs::read_dir(&state.paths.profiles_dir)
+            .expect("read profiles_dir")
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".restore-stage-")
+            })
+            .collect();
+        assert!(
+            leftover_stages.is_empty(),
+            "staged restore dirs must be cleaned up on rollback: {leftover_stages:?}"
         );
     }
 }

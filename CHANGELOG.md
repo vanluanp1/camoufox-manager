@@ -8,6 +8,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.1.2] - 2026-12-28
+
+### Added & Improved (Documentation)
+* **First-Class Linux Documentation (`README.md`, `docs/README.vi.md`):** Added prebuilt Linux binary installation (`camoufox-manager-linux-x86_64` + `camoufox-manager-linux-x86_64.sha256` verification, portable `~/Applications/camoufox-manager/` layout, GUI / `--headless` / `--mcp` modes), source-build dependencies for **Arch / CachyOS**, **Ubuntu / Debian**, and **Fedora** with `./run.sh` flags, `~/.cache/camoucat/` & GeoIP auto-discovery notes, Wayland `vsync: false` / `WINIT_UNIX_BACKEND=x11` / SSH `--headless` tips, and per-DE Linux Window Tiler setup.
+
+### Fixed (Linux QA Track 1 — GUI, Web UI, Fingerprint Integrity & Packaging)
+* **Linux `.desktop` Installer Path & Escaping (`scripts/install-desktop.sh`, `assets/camoufox-manager.desktop.template`):** Canonicalizes `EXEC_PATH` to an absolute path, sets `WORK_DIR` to `$REPO_DIR` for Cargo `target/{release,debug}` builds or `dirname "$EXEC_PATH"` for standalone portable binaries, applies Freedesktop double-quoting & special-character escaping (`__EXEC_CMD__`, `__TRY_EXEC__`, `__WORK_DIR__`), and sets `Categories=Network;WebBrowser;` for zero `desktop-file-validate` errors/warnings/hints.
+* **Strict Profile Fingerprint Engine/OS Validation (`src/lib.rs`, `src/api.rs`, `web/app.js`):** Added `service::validate_profile_fingerprint` in `create_profile` and `update_profile` rejecting mismatched `fp.os`, engine payload, `chromium.platform`, or forbidden `extra_args` with `400 Bad Request`; added `invalidatePendingFingerprint()` and `isPendingFingerprintCompatible()` in `web/app.js` whenever Engine, OS, Core, or Proxy changes.
+* **Native GUI Bulk Proxy Partial Errors (`src/gui/proxies.rs`, `src/gui/mod.rs`):** Added `summarize_add_proxies_result` so partial parse errors display `ToastKind::Warning` with the first error message and preserve `raw_input` instead of clearing the textarea with a green toast.
+* **Embedded Web UI `1280×720` Backups Fit (`web/app.js`, `web/style.css`):** Added `.backup-filename` ellipsis truncation + responsive `.grid-2-asym` tightening so `#backups-table` renders with `0px` horizontal overflow at `1280×720` and `1440×900`.
+
+### Fixed (Linux QA Track 2 — Runtime, Wayland Tiling, Atomic Restore & Proxy Parser)
+* **External Exit Proxy Relay Leak (`src/process.rs`, `src/config.rs`):** Fixed `spawn_exit_watcher` to still reap the watched relay port when `running_profiles` was already pruned (`None => true`, keeping the `watched_relay_port` guard against stale relaunch races), plus defense-in-depth dead-relay cleanup in `AppState::running_profile_diags()`.
+* **Camoucat Linux Wayland `app_id` Matching (`src/engine/camoucat.rs`):** Under `#[cfg(target_os = "linux")]`, passes both `--class` and `--name` plus `MOZ_APP_REMOTINGNAME=<window_class>` so Wayland compositors (`kwin_wayland`, Hyprland, Sway, `kdotool`) and X11 (`WM_CLASS`) reliably match `camou-prof-<id>`.
+* **KDE KWin 6 Panel/Dock Grid Projection (`src/window_tiler/linux.rs`):** Updated `build_kwin_tile_script` to query live `workspace.clientArea(KWin.MaximizeArea, ...)` and project non-overlapping `(cols, rows, gap)` grids cleanly inside usable monitor bounds without clipping behind top panels or bottom docks.
+* **Atomic SQLite Full Restore Rollback (`src/db.rs`, `src/backup.rs`):** Added `FullRestorePlan` + `Database::apply_full_restore_tx` executing all Full Restore deletes and inserts inside a single SQLite `conn.transaction()`, ensuring any mid-restore FK/constraint failure rolls back 100% cleanly and removes `.restore-stage-*` temp dirs without wiping live profiles/proxies/settings.
+* **Bracketed IPv6 Proxy Parsing with `@` in Password (`src/proxy_checker.rs`):** Validated `[ipv6]:port[:user:pass]` before `rsplit_once('@')` so inputs like `[::1]:8081:u:p@ss` parse cleanly (full Linux offline test suite: **110/110 passing** — `109` lib + `1` bin).
+
+---
+
 ## [0.1.1] - 2026-12-27
 
 ### Security

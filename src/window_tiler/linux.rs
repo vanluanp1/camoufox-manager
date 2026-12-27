@@ -256,7 +256,9 @@ impl WindowTiler for LinuxWindowTiler {
         let pairs: Vec<(&WindowTarget, WindowRect)> = targets.iter().zip(rects).collect();
 
         match self.desktop {
-            LinuxDesktop::KdeWayland | LinuxDesktop::KdeX11 => self.arrange_kde(&pairs).await,
+            LinuxDesktop::KdeWayland | LinuxDesktop::KdeX11 => {
+                self.arrange_kde(&pairs, monitor, cols, rows, gap).await
+            }
             LinuxDesktop::Hyprland => self.arrange_hyprland(&pairs).await,
             LinuxDesktop::Sway => self.arrange_sway(&pairs).await,
             LinuxDesktop::X11Generic => self.arrange_x11(&pairs).await,
@@ -337,12 +339,18 @@ impl LinuxWindowTiler {
     async fn arrange_kde(
         &self,
         pairs: &[(&WindowTarget, WindowRect)],
+        monitor: &MonitorInfo,
+        cols: Option<u32>,
+        rows: Option<u32>,
+        gap: u32,
     ) -> AppResult<ArrangeWindowsResult> {
         if self.tools.kdotool {
             return self.arrange_kdotool(pairs).await;
         }
         if self.tools.has_kwin_dbus() {
-            return self.arrange_kwin_dbus(pairs).await;
+            return self
+                .arrange_kwin_dbus(pairs, monitor, cols, rows, gap)
+                .await;
         }
         if self.desktop == LinuxDesktop::KdeX11 && (self.tools.wmctrl || self.tools.xdotool) {
             return self.arrange_x11(pairs).await;
@@ -409,49 +417,12 @@ impl LinuxWindowTiler {
     async fn arrange_kwin_dbus(
         &self,
         pairs: &[(&WindowTarget, WindowRect)],
+        monitor: &MonitorInfo,
+        cols: Option<u32>,
+        rows: Option<u32>,
+        gap: u32,
     ) -> AppResult<ArrangeWindowsResult> {
-        let script_specs: Vec<serde_json::Value> = pairs
-            .iter()
-            .map(|(t, r)| {
-                let pids = crate::process::process_tree_pids(t.pid);
-                serde_json::json!({
-                    "class": t.window_class.to_ascii_lowercase(),
-                    "pids": pids,
-                    "x": r.x,
-                    "y": r.y,
-                    "width": r.width,
-                    "height": r.height,
-                })
-            })
-            .collect();
-
-        let specs_json = serde_json::to_string(&script_specs)?;
-        let script_body = format!(
-            r#"(function() {{
-  var targets = {specs_json};
-  var wins = (typeof workspace.windowList === "function")
-    ? workspace.windowList()
-    : (typeof workspace.clientList === "function" ? workspace.clientList() : []);
-  for (var i = 0; i < targets.length; i++) {{
-    var t = targets[i];
-    for (var j = 0; j < wins.length; j++) {{
-      var w = wins[j];
-      if (!w || w.skipTaskbar || w.desktopWindow || w.dock) continue;
-      var cls = String(w.resourceClass || "").toLowerCase();
-      var name = String(w.resourceName || "").toLowerCase();
-      var classMatch = t.class.length > 0 && (cls.indexOf(t.class) !== -1 || name.indexOf(t.class) !== -1);
-      var pidMatch = t.pids.indexOf(w.pid) !== -1;
-      if (classMatch || pidMatch) {{
-        w.minimized = false;
-        if (typeof w.setMaximize === "function") w.setMaximize(false, false);
-        w.frameGeometry = {{ x: t.x, y: t.y, width: t.width, height: t.height }};
-        break;
-      }}
-    }}
-  }}
-}})();
-"#
-        );
+        let script_body = build_kwin_tile_script(pairs, monitor, cols, rows, gap)?;
 
         let plugin_name = format!("camoufox_tile_{}", Uuid::new_v4().simple());
         let script_path = env::temp_dir().join(format!("{plugin_name}.js"));
@@ -1184,6 +1155,163 @@ async fn run_cmd(program: &str, args: &[&str]) -> AppResult<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn resolve_grid_dims(count: usize, cols: Option<u32>, rows: Option<u32>) -> (u32, u32) {
+    let count_u32 = u32::try_from(count.max(1)).unwrap_or(u32::MAX);
+    match (cols.filter(|&c| c > 0), rows.filter(|&r| r > 0)) {
+        (Some(c), Some(r)) => (c, r),
+        (Some(c), None) => (c, count_u32.div_ceil(c).max(1)),
+        (None, Some(r)) => (count_u32.div_ceil(r).max(1), r),
+        (None, None) => {
+            let c = (count.max(1) as f64).sqrt().ceil().max(1.0) as u32;
+            let r = count_u32.div_ceil(c).max(1);
+            (c, r)
+        }
+    }
+}
+
+/// Build the KWin 5/6 JavaScript snippet used by DBus scripting fallback.
+/// Uses KWin's live `workspace.clientArea(KWin.MaximizeArea, ...)` so top panels and bottom docks
+/// are respected accurately without overlapping grid rows or clipping under panels.
+fn build_kwin_tile_script(
+    pairs: &[(&WindowTarget, WindowRect)],
+    monitor: &MonitorInfo,
+    cols: Option<u32>,
+    rows: Option<u32>,
+    gap: u32,
+) -> AppResult<String> {
+    let (grid_cols, grid_rows) = resolve_grid_dims(pairs.len(), cols, rows);
+    let script_specs: Vec<serde_json::Value> = pairs
+        .iter()
+        .enumerate()
+        .map(|(slot, (t, r))| {
+            let pids = crate::process::process_tree_pids(t.pid);
+            serde_json::json!({
+                "slot": slot,
+                "class": t.window_class.to_ascii_lowercase(),
+                "pids": pids,
+                "x": r.x,
+                "y": r.y,
+                "width": r.width,
+                "height": r.height,
+            })
+        })
+        .collect();
+
+    let specs_json = serde_json::to_string(&script_specs)?;
+    let monitor_json = serde_json::to_string(&serde_json::json!({
+        "x": monitor.x,
+        "y": monitor.y,
+        "width": monitor.width,
+        "height": monitor.height,
+    }))?;
+    let grid_json = serde_json::to_string(&serde_json::json!({
+        "cols": grid_cols,
+        "rows": grid_rows,
+        "gap": gap,
+    }))?;
+
+    Ok(format!(
+        r#"(function() {{
+  var targets = {specs_json};
+  var mon = {monitor_json};
+  var grid = {grid_json};
+  var wins = (typeof workspace.windowList === "function")
+    ? workspace.windowList()
+    : (typeof workspace.clientList === "function" ? workspace.clientList() : []);
+  var areaKind = (typeof KWin !== "undefined" && KWin.MaximizeArea !== undefined)
+    ? KWin.MaximizeArea
+    : 2;
+
+  function findTargetScreen() {{
+    var screens = workspace.screens;
+    if (!screens || !screens.length) return null;
+    var cx = mon.x + mon.width / 2;
+    var cy = mon.y + mon.height / 2;
+    for (var s = 0; s < screens.length; s++) {{
+      var sc = screens[s];
+      var g = sc && sc.geometry;
+      if (g && cx >= g.x && cx < g.x + g.width && cy >= g.y && cy < g.y + g.height) {{
+        return sc;
+      }}
+    }}
+    return null;
+  }}
+
+  function resolveWorkArea(w) {{
+    if (typeof workspace.clientArea !== "function") return null;
+    var area = null;
+    try {{
+      var sc = findTargetScreen();
+      if (sc && workspace.currentDesktop !== undefined) {{
+        area = workspace.clientArea(areaKind, sc, workspace.currentDesktop);
+      }}
+    }} catch (e) {{}}
+    if (!area || area.width < 200 || area.height < 200) {{
+      try {{
+        area = workspace.clientArea(areaKind, w);
+      }} catch (e) {{}}
+    }}
+    if (!area || area.width < 200 || area.height < 200) return null;
+    // Only project onto KWin's area when it belongs to the requested monitor.
+    if (area.x + area.width <= mon.x || area.x >= mon.x + mon.width ||
+        area.y + area.height <= mon.y || area.y >= mon.y + mon.height) {{
+      return null;
+    }}
+    return area;
+  }}
+
+  function computeTargetRect(t, area) {{
+    if (!area) {{
+      return {{ x: t.x, y: t.y, width: t.width, height: t.height }};
+    }}
+    var cols = Math.max(1, grid.cols);
+    var rows = Math.max(1, grid.rows);
+    var gap = Math.max(0, grid.gap);
+    var totalGapX = gap * (cols + 1);
+    var totalGapY = gap * (rows + 1);
+    var cellW = Math.max(100, Math.floor((area.width - totalGapX) / cols));
+    var cellH = Math.max(100, Math.floor((area.height - totalGapY) / rows));
+    var slot = t.slot % Math.max(1, cols * rows);
+    var col = slot % cols;
+    var row = Math.floor(slot / cols);
+    var gx = Math.round(area.x + gap + col * (cellW + gap));
+    var gy = Math.round(area.y + gap + row * (cellH + gap));
+    var maxW = Math.max(100, Math.floor(area.x + area.width - gx));
+    var maxH = Math.max(100, Math.floor(area.y + area.height - gy));
+    return {{
+      x: gx,
+      y: gy,
+      width: Math.min(cellW, maxW),
+      height: Math.min(cellH, maxH)
+    }};
+  }}
+
+  var used = [];
+  for (var i = 0; i < targets.length; i++) {{
+    var t = targets[i];
+    for (var j = 0; j < wins.length; j++) {{
+      var w = wins[j];
+      if (!w || w.skipTaskbar || w.desktopWindow || w.dock) continue;
+      if (used.indexOf(w) !== -1) continue;
+      var cls = String(w.resourceClass || "").toLowerCase();
+      var name = String(w.resourceName || "").toLowerCase();
+      var classMatch = t.class.length > 0 && (cls.indexOf(t.class) !== -1 || name.indexOf(t.class) !== -1);
+      var pidMatch = t.pids.indexOf(w.pid) !== -1;
+      if (classMatch || pidMatch) {{
+        used.push(w);
+        w.minimized = false;
+        if (typeof w.setMaximize === "function") w.setMaximize(false, false);
+        var area = resolveWorkArea(w);
+        w.frameGeometry = computeTargetRect(t, area);
+        break;
+      }}
+    }}
+  }}
+}})();
+"#
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,5 +1402,45 @@ mod tests {
         assert_eq!(xm.len(), 2);
         assert!(xm[0].is_primary);
         assert_eq!(xm[1].x, 2560);
+    }
+
+    #[test]
+    fn kwin_tile_script_projects_grid_into_maximize_area() {
+        let monitor = MonitorInfo {
+            id: "1".to_string(),
+            name: "eDP-1".to_string(),
+            x: 0,
+            y: 0,
+            width: 1536,
+            height: 864,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1536,
+            work_height: 820,
+            scale: 1.25,
+            is_primary: true,
+        };
+        let t1 = WindowTarget {
+            profile_id: "p1".to_string(),
+            pid: 1001,
+            window_class: "camou-prof-p1".to_string(),
+        };
+        let t2 = WindowTarget {
+            profile_id: "p2".to_string(),
+            pid: 1002,
+            window_class: "camou-prof-p2".to_string(),
+        };
+        let rects = compute_grid_rects(&monitor, 2, Some(2), Some(2), 10);
+        let pairs = vec![(&t1, rects[0]), (&t2, rects[1])];
+        let js =
+            build_kwin_tile_script(&pairs, &monitor, Some(2), Some(2), 10).expect("build kwin js");
+
+        assert!(js.contains("KWin.MaximizeArea"));
+        assert!(js.contains("workspace.clientArea"));
+        assert!(js.contains("camou-prof-p1"));
+        assert!(js.contains("camou-prof-p2"));
+        assert!(js.contains("\"cols\":2"));
+        assert!(js.contains("\"rows\":2"));
+        assert!(js.contains("\"gap\":10"));
     }
 }

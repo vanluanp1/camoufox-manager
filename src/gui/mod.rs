@@ -108,7 +108,7 @@ pub enum GuiEvent {
     BulkProfilesDone(Result<(ToastKind, String), String>),
     CookiesExported(String, Result<Vec<CookieItem>, String>),
     CookiesImported(String, Result<usize, String>),
-    ProxiesAdded(Result<String, String>),
+    ProxiesAdded(Result<(ToastKind, String, bool), String>),
     ProxiesChecked(Result<usize, String>),
     ProxyDeleted(Result<String, String>),
     WindowsArranged(Result<ArrangeWindowsResult, String>),
@@ -811,10 +811,12 @@ impl CamoufoxApp {
                     self.push_toast(ToastKind::Error, format!("Import cookies lỗi: {err}"));
                 }
 
-                GuiEvent::ProxiesAdded(Ok(msg)) => {
+                GuiEvent::ProxiesAdded(Ok((kind, msg, clear_input))) => {
                     self.adding_proxies = false;
-                    self.proxies_ui.raw_input.clear();
-                    self.push_toast(ToastKind::Success, msg);
+                    if clear_input {
+                        self.proxies_ui.raw_input.clear();
+                    }
+                    self.push_toast(kind, msg);
                     self.spawn_refresh_proxies(ctx);
                 }
                 GuiEvent::ProxiesAdded(Err(err)) => {

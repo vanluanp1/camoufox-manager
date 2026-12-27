@@ -71,7 +71,7 @@
 ### Trên Windows (10 / 11)
 
 #### Cách 1: Dùng bản phát hành sẵn (Khuyên dùng)
-1. Tải `camoufox-manager-windows-x86_64.exe` tại mục **[GitHub Releases](https://github.com/vanluanp1/camoufox-manager/releases)**.
+1. Tải `camoufox-manager-windows-x86_64.exe` tại mục **[GitHub Releases (mới nhất)](https://github.com/vanluanp1/camoufox-manager/releases/latest)**.
 2. Đặt file vào một thư mục riêng (ví dụ `D:\camoufox-manager\`) để dữ liệu được lưu gọn cùng chỗ.
 3. **Nhấp đúp trực tiếp** để mở cửa sổ **Native Desktop GUI**, hoặc chạy bằng PowerShell:
    ```powershell
@@ -97,33 +97,74 @@
   .\target\release\camoufox-manager.exe
   ```
 
-### Trên Linux (CachyOS / Arch / Ubuntu / Debian)
+### Trên Linux (CachyOS / Arch / Ubuntu / Debian / Fedora)
 
-#### 1. Build và chạy nhanh
+#### Cách 1: Dùng bản phát hành sẵn (Khuyên dùng)
+1. Tải `camoufox-manager-linux-x86_64` và `camoufox-manager-linux-x86_64.sha256` tại mục **[GitHub Releases (mới nhất)](https://github.com/vanluanp1/camoufox-manager/releases/latest)**.
+2. Đặt cả hai tệp vào một thư mục portable riêng (ví dụ `~/Applications/camoufox-manager/`) để thư mục `data/` luôn nằm gọn cùng cấp với binary, kiểm tra checksum và khởi chạy:
+   ```bash
+   mkdir -p ~/Applications/camoufox-manager
+   cd ~/Applications/camoufox-manager
+   sha256sum -c camoufox-manager-linux-x86_64.sha256
+   chmod +x camoufox-manager-linux-x86_64
+
+   # Mặc định: mở cửa sổ Native Desktop GUI (+ Local API / Web UI nền tại 127.0.0.1:8765)
+   ./camoufox-manager-linux-x86_64
+
+   # Chế độ chỉ chạy server (không cần màn hình — dùng tốt trên VPS/SSH Linux):
+   ./camoufox-manager-linux-x86_64 --headless
+
+   # Chế độ MCP Stdio thuần (JSON-RPC 2.0 trên stdout):
+   ./camoufox-manager-linux-x86_64 --mcp
+   ```
+3. *(Tùy chọn)* Tạo shortcut & biểu tượng trong Menu ứng dụng cho bản binary tải sẵn (chạy từ thư mục repo):
+   ```bash
+   ./scripts/install-desktop.sh ~/Applications/camoufox-manager/camoufox-manager-linux-x86_64
+   ```
+
+#### Cách 2: Tự build từ mã nguồn trên Linux
+Cài Rust (`rustup`) và các thư viện đồ họa cần cho `eframe`/`winit`/`glow`:
+
+* **Arch / CachyOS / EndeavourOS:**
+  ```bash
+  sudo pacman -S --needed base-devel rustup libxkbcommon wayland mesa libglvnd libx11 libxcursor libxrandr libxi
+  ```
+* **Ubuntu / Debian:**
+  ```bash
+  sudo apt-get update && sudo apt-get install -y \
+    build-essential pkg-config libxkbcommon-dev libwayland-dev \
+    libgl1-mesa-dev libegl1-mesa-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+  ```
+* **Fedora:**
+  ```bash
+  sudo dnf install -y \
+    gcc pkg-config libxkbcommon-devel wayland-devel \
+    mesa-libGL-devel mesa-libEGL-devel libX11-devel libXcursor-devel libXrandr-devel libXi-devel
+  ```
+
+Clone mã nguồn và chạy qua `./run.sh` (mọi thông báo của launcher chỉ ghi ra `stderr`, giữ `stdout` sạch tuyệt đối cho `--mcp`):
 ```bash
 git clone https://github.com/vanluanp1/camoufox-manager.git
 cd camoufox-manager
-./run.sh
-```
-> **Lưu ý trên Ubuntu / Debian:** Cài trước các thư viện đồ họa cần cho `eframe`/`winit`/`glow`:
-> ```bash
-> sudo apt-get update && sudo apt-get install -y \
->   libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev \
->   libx11-dev libxcursor-dev libxrandr-dev libxi-dev
-> ```
-
-#### 2. Cài shortcut & biểu tượng vào Menu ứng dụng (KDE Plasma / Start Menu)
-```bash
-./scripts/install-desktop.sh
+./run.sh                    # Tự build release lần đầu & mở Native Desktop GUI
+./run.sh --headless         # Chế độ chỉ server (Web UI + REST API + HTTP MCP)
+./run.sh --mcp              # Chế độ MCP Stdio thuần
+./run.sh --rebuild          # Build lại bản release sau khi git pull
+./run.sh --dev              # Build & chạy bản debug (target/debug/camoufox-manager)
 ```
 
-#### 3. Công cụ xếp cửa sổ tùy chọn trên Linux
+#### Tích hợp Menu Desktop, Wayland/X11 & Tự nhận diện Cache trên Linux
+* **Shortcut KDE Plasma / FreeDesktop:** Chạy `./scripts/install-desktop.sh` (hoặc truyền đường dẫn binary tùy chỉnh `./scripts/install-desktop.sh /path/to/camoufox-manager`). Script sẽ cài bộ icon vào `~/.local/share/icons/hicolor/` và tạo `~/.local/share/applications/camoufox-manager.desktop` (`Exec=`, `TryExec=`, `Path=`, `StartupWMClass=camoufox-manager`). Để gỡ shortcut, chỉ cần xóa `~/.local/share/applications/camoufox-manager.desktop` và `~/.local/share/icons/hicolor/*/apps/camoufox-manager.png`.
+* **Tự nhận diện Cache sẵn có:** Khi khởi động, bản Linux tự động quét và nhận diện nhân Camoucat cài sẵn tại `~/.cache/camoucat/` và cơ sở dữ liệu GeoIP tại `~/.cache/camoucore/geoip/*.mmdb` (có thể ghi đè bằng biến `CAMOUFOX_GEOIP_PATH`).
+* **Wayland, X11 & Server không màn hình:** Native GUI tự động bật `vsync: false` khi chạy trên Wayland (`WAYLAND_DISPLAY`) để tránh lỗi treo `(Not Responding)` của Mesa `eglSwapBuffers` trên KDE Plasma ([ADR-0004](adr/0004-native-gui-and-wayland-vsync.md)). Nếu gặp sự cố hiển thị trên compositor đặc thù hoặc driver NVIDIA, có thể ép chạy qua XWayland/X11 bằng `WINIT_UNIX_BACKEND=x11 ./camoufox-manager-linux-x86_64`. Trên server Linux / SSH không có giao diện đồ họa, dùng cờ `--headless` hoặc `--mcp`.
+
+#### Công cụ xếp cửa sổ tùy chọn trên Linux
 | Môi trường Desktop (DE) | Công cụ cần có |
 | :--- | :--- |
-| **KDE Plasma (Wayland)** | `sudo pacman -S kdotool` |
+| **KDE Plasma (Wayland)** | `kdotool` / KWin scripting — Arch/CachyOS: `sudo pacman -S kdotool` (hoặc AUR `paru -S kdotool`); Ubuntu/Fedora/distro khác: `cargo install kdotool` |
 | **Hyprland** | Có sẵn `hyprctl` |
 | **Sway** | Có sẵn `swaymsg` |
-| **X11 (XFCE / i3 / Openbox / ...)** | `sudo pacman -S wmctrl xdotool` (hoặc `apt install wmctrl xdotool`) |
+| **X11 (XFCE / i3 / Openbox / ...)** | `wmctrl` & `xdotool` (`pacman -S wmctrl xdotool` / `apt install wmctrl xdotool` / `dnf install wmctrl xdotool`) |
 | **GNOME Wayland** | Mutter chặn ứng dụng ngoài di chuyển cửa sổ (ứng dụng sẽ hiển thị cảnh báo rõ ràng). |
 
 ---

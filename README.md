@@ -9,6 +9,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/vanluanp1/camoufox-manager/releases/latest">
+    <img alt="Release: v0.1.2" src="https://img.shields.io/badge/Release-v0.1.2-0ea5e9" />
+  </a>
   <a href="https://github.com/vanluanp1/camoufox-manager/actions/workflows/release.yml">
     <img alt="CI & Release" src="https://github.com/vanluanp1/camoufox-manager/actions/workflows/release.yml/badge.svg" />
   </a>
@@ -193,7 +196,7 @@ Security invariants are enforced in code and continuously verified by offline un
 ### Windows (10 / 11)
 
 #### Option 1: Prebuilt Single Executable (Recommended)
-1. Download `camoufox-manager-windows-x86_64.exe` from **[GitHub Releases](https://github.com/vanluanp1/camoufox-manager/releases)** (includes embedded app icon and PE version metadata).
+1. Download `camoufox-manager-windows-x86_64.exe` from **[GitHub Releases (latest)](https://github.com/vanluanp1/camoufox-manager/releases/latest)** (includes embedded app icon and PE version metadata).
 2. Place it in a dedicated folder (e.g., `D:\camoufox-manager\`) and double-click to launch the Native Desktop GUI — or run from PowerShell:
    ```powershell
    .\camoufox-manager-windows-x86_64.exe
@@ -220,34 +223,74 @@ Security invariants are enforced in code and continuously verified by offline un
 
 ---
 
-### Linux (CachyOS / Arch / Ubuntu / Debian)
+### Linux (CachyOS / Arch / Ubuntu / Debian / Fedora)
 
-#### 1. Build & Launch
+#### Option 1: Prebuilt Linux Binary (Recommended)
+1. Download `camoufox-manager-linux-x86_64` and `camoufox-manager-linux-x86_64.sha256` from **[GitHub Releases (latest)](https://github.com/vanluanp1/camoufox-manager/releases/latest)**.
+2. Move both files into a dedicated portable folder (e.g., `~/Applications/camoufox-manager/`) so `data/` stays cleanly beside the binary, verify the checksum, and launch:
+   ```bash
+   mkdir -p ~/Applications/camoufox-manager
+   cd ~/Applications/camoufox-manager
+   sha256sum -c camoufox-manager-linux-x86_64.sha256
+   chmod +x camoufox-manager-linux-x86_64
+
+   # Default: Native Desktop GUI (+ background Local API / Web UI on 127.0.0.1:8765)
+   ./camoufox-manager-linux-x86_64
+
+   # Headless server-only mode (no display required — ideal for SSH / Linux servers):
+   ./camoufox-manager-linux-x86_64 --headless
+
+   # Pure MCP Stdio mode (JSON-RPC 2.0 on stdout):
+   ./camoufox-manager-linux-x86_64 --mcp
+   ```
+3. *(Optional)* Register the application icon and Start Menu / KRunner shortcut pointing to your prebuilt binary (from a clone of this repo):
+   ```bash
+   ./scripts/install-desktop.sh ~/Applications/camoufox-manager/camoufox-manager-linux-x86_64
+   ```
+
+#### Option 2: Build from Source on Linux
+Install the Rust toolchain (`rustup`) plus the system graphics headers required by `eframe`/`winit`/`glow`:
+
+* **Arch / CachyOS / EndeavourOS:**
+  ```bash
+  sudo pacman -S --needed base-devel rustup libxkbcommon wayland mesa libglvnd libx11 libxcursor libxrandr libxi
+  ```
+* **Ubuntu / Debian:**
+  ```bash
+  sudo apt-get update && sudo apt-get install -y \
+    build-essential pkg-config libxkbcommon-dev libwayland-dev \
+    libgl1-mesa-dev libegl1-mesa-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+  ```
+* **Fedora:**
+  ```bash
+  sudo dnf install -y \
+    gcc pkg-config libxkbcommon-devel wayland-devel \
+    mesa-libGL-devel mesa-libEGL-devel libX11-devel libXcursor-devel libXrandr-devel libXi-devel
+  ```
+
+Clone and launch with `./run.sh` (all launcher notices go to `stderr` so `./run.sh --mcp` keeps `stdout` clean):
 ```bash
 git clone https://github.com/vanluanp1/camoufox-manager.git
 cd camoufox-manager
-./run.sh
+./run.sh                    # Builds release on first run & opens Native Desktop GUI
+./run.sh --headless         # Server-only mode (Web UI + REST API + HTTP MCP)
+./run.sh --mcp              # Pure MCP Stdio mode
+./run.sh --rebuild          # Force cargo build --release after pulling updates
+./run.sh --dev              # Build & run debug binary (target/debug/camoufox-manager)
 ```
-> **Ubuntu / Debian build prerequisites** (graphics headers for `eframe`/`winit`/`glow`):
-> ```bash
-> sudo apt-get update && sudo apt-get install -y \
->   libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev \
->   libx11-dev libxcursor-dev libxrandr-dev libxi-dev
-> ```
 
-#### 2. Install Desktop Menu Shortcut & Icons (KDE Plasma / FreeDesktop)
-```bash
-./scripts/install-desktop.sh
-```
-Installs `assets/icon-{64,256,512}.png` to `~/.local/share/icons/hicolor/` and writes `~/.local/share/applications/camoufox-manager.desktop` with `Exec=`, `TryExec=`, `Path=`, and `StartupWMClass=camoufox-manager`.
+#### Desktop Menu Integration, Wayland/X11 & Cache Notes
+* **KDE Plasma / FreeDesktop Shortcut:** Run `./scripts/install-desktop.sh` (or pass a custom binary path `./scripts/install-desktop.sh /path/to/camoufox-manager`). Installs `assets/icon-{64,256,512}.png` into `~/.local/share/icons/hicolor/` and writes `~/.local/share/applications/camoufox-manager.desktop` (`Exec=`, `TryExec=`, `Path=`, `StartupWMClass=camoufox-manager`). To uninstall, remove `~/.local/share/applications/camoufox-manager.desktop` and `~/.local/share/icons/hicolor/*/apps/camoufox-manager.png`.
+* **Auto-Discovered Local Caches:** On startup, Linux automatically detects existing Camoucat installations under `~/.cache/camoucat/` and offline MaxMind databases under `~/.cache/camoucore/geoip/*.mmdb` (override via `CAMOUFOX_GEOIP_PATH`).
+* **Wayland, X11 & Headless Servers:** Native GUI automatically sets `vsync: false` when `WAYLAND_DISPLAY` is present to avoid Mesa `eglSwapBuffers` `(Not Responding)` freezes on KDE Plasma ([ADR-0004](docs/adr/0004-native-gui-and-wayland-vsync.md)). If an unusual Wayland compositor or NVIDIA driver has rendering quirks, force XWayland/X11 with `WINIT_UNIX_BACKEND=x11 ./camoufox-manager-linux-x86_64`. On SSH or headless Linux servers without a display, use `--headless` or `--mcp`.
 
-#### 3. Optional Linux Window Tiling Helpers
+#### Optional Linux Window Tiling Helpers
 | Desktop Environment | Tooling |
 | :--- | :--- |
-| **KDE Plasma (Wayland)** | `sudo pacman -S kdotool` |
+| **KDE Plasma (Wayland)** | `kdotool` / KWin scripting — Arch/CachyOS: `sudo pacman -S kdotool` (or AUR `paru -S kdotool`); Ubuntu/Fedora/other distros: `cargo install kdotool` |
 | **Hyprland** | Built-in `hyprctl` |
 | **Sway** | Built-in `swaymsg` |
-| **X11 (XFCE / i3 / Openbox / ...)** | `sudo pacman -S wmctrl xdotool` (or `apt install wmctrl xdotool`) |
+| **X11 (XFCE / i3 / Openbox / ...)** | `wmctrl` & `xdotool` (`pacman -S wmctrl xdotool` / `apt install wmctrl xdotool` / `dnf install wmctrl xdotool`) |
 | **GNOME Wayland** | Mutter restricts programmatic window placement; the UI surfaces an explicit warning. |
 
 ---
@@ -413,13 +456,13 @@ cargo test
 ```
 
 * **Zero compiler / Clippy warnings** across all targets (`lib`, `bin`, `tests`).
-* **99 offline unit & integration tests** on Windows (`99` on Linux) covering:
-  * SQLite migrations (`PRAGMA user_version`), foreign keys, and `VACUUM INTO` hot snapshots.
-  * Local Proxy Relay HTTP CONNECT, HTTPS upstream TLS (`rustls` + `webpki-roots`), SOCKS5 RFC 1929 auth, live upstream hot-swap, and special-character proxy password parsing over mock loopback TCP servers.
-  * Strict `CAMOU_PREFS_*` `i32` bounds, UTF-8 boundary chunking (`<= 2048` bytes), Smart UA Sync, and CLI flag-injection guards (both launch-time and persisted Chromium `extra_args`).
+* **110 offline unit & integration tests on Linux** (`109` lib + `1` bin; cross-platform Windows CI verified) covering:
+  * SQLite migrations (`PRAGMA user_version`), foreign keys, `VACUUM INTO` hot snapshots, and atomic `Database::apply_full_restore_tx` rollback on mid-restore FK failure.
+  * Local Proxy Relay HTTP CONNECT, HTTPS upstream TLS (`rustls` + `webpki-roots`), SOCKS5 RFC 1929 auth, live upstream hot-swap, and special-character / bracketed IPv6 (`[::1]:8081:u:p@ss`) proxy parsing over mock loopback TCP servers.
+  * Strict `validate_profile_fingerprint` (engine/OS coherence), `CAMOU_PREFS_*` `i32` bounds, UTF-8 boundary chunking (`<= 2048` bytes), Smart UA Sync, and CLI flag-injection guards (both launch-time and persisted Chromium `extra_args`).
   * Argon2id + AES-256-GCM `.cfbak` roundtrip, AAD tamper detection, Zip Slip & chained-symlink tar traversal rejection, strict Full Restore profile path containment, cache pruning, and host-core preservation.
   * Core installer concurrency lock (`409 Conflict`), HTTP `416` stale `.download` recovery, Stealth CDP (`Runtime.enable` block) & W3C WebDriver BiDi (`session.end` restart + immediate backlog cancellation) sync transports.
-  * Win32 Job Objects, race-safe exit watcher, Win32 window candidate ranking & monitor enumeration, expanded IPv6 loopback Host/Origin + JSON-RPC `-32700`/`-32600` validation, Windows verbatim path normalization, and embedded Noto Sans TTF `cmap` glyph coverage across all `src/gui/*.rs`.
+  * Win32 Job Objects, race-safe exit watcher + diagnostics dead-relay cleanup, Camoucat Wayland `--name` + `MOZ_APP_REMOTINGNAME`, KDE KWin `MaximizeArea` grid projection, Win32 window candidate ranking & monitor enumeration, expanded IPv6 loopback Host/Origin + JSON-RPC `-32700`/`-32600` validation, Windows verbatim path normalization, and embedded Noto Sans TTF `cmap` glyph coverage across all `src/gui/*.rs`.
 * **Tagged Release Automation:** Pushing a `v*` tag builds and publishes `camoufox-manager-linux-x86_64` and `camoufox-manager-windows-x86_64.exe` with verified PE version metadata and SHA-256 checksums.
 
 ---

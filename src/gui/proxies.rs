@@ -479,19 +479,7 @@ impl CamoufoxApp {
             .await
             .map_err(|e| format!("task join error: {e}"))
             .and_then(|r| r.map_err(|e| e.to_string()))
-            .map(|val| {
-                let added = val.get("added").and_then(|v| v.as_u64()).unwrap_or(0);
-                let err_cnt = val
-                    .get("errors")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                if err_cnt > 0 {
-                    format!("Đã thêm {added} proxy ({err_cnt} dòng lỗi cú pháp)")
-                } else {
-                    format!("Đã thêm {added} proxy vào kho")
-                }
-            });
+            .map(|val| summarize_add_proxies_result(&val));
             let _ = tx.send(GuiEvent::ProxiesAdded(res));
             ctx_clone.request_repaint();
         });
@@ -546,5 +534,65 @@ impl CamoufoxApp {
             let _ = tx.send(GuiEvent::ProxyDeleted(res));
             ctx_clone.request_repaint();
         });
+    }
+}
+
+/// Summarize `service::add_proxies` output: on partial parse errors, surface `ToastKind::Warning`
+/// with the first parse error detail and preserve the user's textarea (`clear_input = false`).
+fn summarize_add_proxies_result(val: &serde_json::Value) -> (theme::ToastKind, String, bool) {
+    let added = val.get("added").and_then(|v| v.as_u64()).unwrap_or(0);
+    let errors = val
+        .get("errors")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if !errors.is_empty() {
+        let first_err = errors
+            .first()
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("định dạng không hợp lệ");
+        (
+            theme::ToastKind::Warning,
+            format!(
+                "Đã thêm {added} proxy ({} dòng lỗi: {first_err})",
+                errors.len()
+            ),
+            false,
+        )
+    } else {
+        (
+            theme::ToastKind::Success,
+            format!("Đã thêm {added} proxy vào kho"),
+            true,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn summarize_add_proxies_result_warns_and_preserves_input_on_partial_errors() {
+        let clean = summarize_add_proxies_result(&json!({
+            "added": 2,
+            "errors": []
+        }));
+        assert_eq!(clean.0, theme::ToastKind::Success);
+        assert!(clean.1.contains("2 proxy"));
+        assert!(clean.2, "clean add should clear textarea");
+
+        let partial = summarize_add_proxies_result(&json!({
+            "added": 1,
+            "errors": ["line 2: proxy missing :port", "line 3: invalid port"]
+        }));
+        assert_eq!(partial.0, theme::ToastKind::Warning);
+        assert!(partial.1.contains("1 proxy"));
+        assert!(partial.1.contains("2 dòng lỗi"));
+        assert!(partial.1.contains("line 2: proxy missing :port"));
+        assert!(!partial.2, "partial errors must preserve textarea");
     }
 }

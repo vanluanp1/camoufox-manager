@@ -422,6 +422,9 @@
     const el = $(id);
     if (!el) return;
     el.classList.add('hidden');
+    if (id === 'modal-profile') {
+      state.pendingProfileFingerprint = null;
+    }
   }
 
   function openConfirm({ title, message, confirmLabel = 'Xác nhận', onConfirm }) {
@@ -961,6 +964,50 @@
     window.setTimeout(() => $('prof-name').focus(), 60);
   }
 
+  function invalidatePendingFingerprint() {
+    const hadPending = state.pendingProfileFingerprint !== null;
+    state.pendingProfileFingerprint = null;
+
+    const id = $('prof-id').value.trim();
+    const engineRadio = document.querySelector('input[name="prof-engine"]:checked');
+    const engine = engineRadio ? engineRadio.value : 'camoucat';
+    const os_target = $('prof-os').value;
+
+    if (!id) {
+      $('prof-fp-json').value = JSON.stringify({
+        note: 'Rust Fingerprint Generator sẽ tự động sinh thông số chuẩn khi lưu profile.',
+        engine,
+        os_target,
+        seed_preview: Math.floor(Math.random() * 2147483647),
+      }, null, 2);
+      $('prof-fp-hint').textContent = hadPending
+        ? 'Cấu hình Engine/OS/Core/Proxy vừa đổi — bản xem trước cũ đã được hủy. Bấm "Ngẫu nhiên Fingerprint" để xem trước mới hoặc Lưu để tự sinh.'
+        : 'Fingerprint thật (UA, WebGL, Screen, Fonts, Seed) được sinh thuần Rust khi lưu.';
+      return;
+    }
+
+    const orig = state.profiles.find((p) => p.id === id);
+    if (orig && orig.os_target === os_target && !hadPending && orig.fingerprint) {
+      $('prof-fp-json').value = JSON.stringify(orig.fingerprint, null, 2);
+      $('prof-fp-hint').textContent = 'Nhấn "Ngẫu nhiên Fingerprint" để gọi Rust generator sinh bộ vân tay mới ngay lập tức.';
+    } else {
+      $('prof-fp-json').value = JSON.stringify({
+        note: 'Cấu hình OS/Core/Proxy vừa thay đổi — bấm "Ngẫu nhiên Fingerprint" để xem trước mới hoặc bấm "Lưu Profile" để Rust tự đồng bộ Fingerprint.',
+        engine,
+        os_target,
+      }, null, 2);
+      $('prof-fp-hint').textContent = 'Bản xem trước cũ đã bị hủy để tránh lệch OS/Engine. Bấm "Ngẫu nhiên Fingerprint" để xem trước mới hoặc bấm Lưu.';
+    }
+  }
+
+  function isPendingFingerprintCompatible(fp, engine, osTarget) {
+    if (!fp || typeof fp !== 'object') return false;
+    if (String(fp.os || '').toLowerCase() !== String(osTarget || '').toLowerCase()) return false;
+    if (engine === 'camoucat') return Boolean(fp.camoucat) && !fp.chromium;
+    if (engine === 'chromium') return Boolean(fp.chromium) && !fp.camoucat;
+    return true;
+  }
+
   async function saveProfileForm(launchAfter = false) {
     const errBox = $('prof-form-error');
     errBox.classList.add('hidden');
@@ -1013,8 +1060,10 @@
           notes,
         };
 
-    if (state.pendingProfileFingerprint) {
+    if (state.pendingProfileFingerprint && isPendingFingerprintCompatible(state.pendingProfileFingerprint, engine, os_target)) {
       payload.fingerprint = state.pendingProfileFingerprint;
+    } else {
+      state.pendingProfileFingerprint = null;
     }
 
     const saveBtn = $('btn-save-profile');
@@ -1968,7 +2017,7 @@
 
       return `<tr>
         <td>
-          <div class="mono-sm">${escapeHtml(filename)}</div>
+          <div class="mono-sm backup-filename" title="${escapeHtml(filename)}">${escapeHtml(filename)}</div>
           ${b.profile_count !== undefined ? `<div class="proxy-meta">${escapeHtml(b.profile_count)} profiles</div>` : ''}
         </td>
         <td><div class="tag-list">${badges}</div></td>
@@ -2568,11 +2617,19 @@
     });
     $('btn-save-and-launch-profile').addEventListener('click', () => saveProfileForm(true));
     $('btn-randomize-fp').addEventListener('click', randomizeProfileFingerprint);
+    $('prof-os').addEventListener('change', invalidatePendingFingerprint);
+    $('prof-proxy').addEventListener('change', invalidatePendingFingerprint);
     $('prof-core-policy').addEventListener('change', (e) => {
       $('prof-core-version').classList.toggle('hidden', e.target.value !== 'pin');
+      invalidatePendingFingerprint();
     });
+    $('prof-core-version').addEventListener('input', invalidatePendingFingerprint);
+    $('prof-core-version').addEventListener('change', invalidatePendingFingerprint);
     document.querySelectorAll('input[name="prof-engine"]').forEach((r) => {
-      r.addEventListener('change', () => updateCoreVersionSuggestions(r.value));
+      r.addEventListener('change', () => {
+        updateCoreVersionSuggestions(r.value);
+        invalidatePendingFingerprint();
+      });
     });
 
     // Cookies modal

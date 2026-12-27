@@ -529,11 +529,41 @@ impl AppState {
         }
     }
 
-    /// Collect snapshots of currently alive running profiles (pruning any already-exited handles).
+    /// Collect snapshots of currently alive running profiles (pruning any already-exited handles
+    /// and shutting down their matching dead local proxy relays as defense-in-depth).
     pub async fn running_profile_diags(&self) -> Vec<RunningProfileDiag> {
-        let mut guard = self.running_profiles.write().await;
-        guard.retain(|_, entry| entry.handle.is_alive());
-        guard.values().map(RunningProfileEntry::to_diag).collect()
+        let (diags, dead_relays) = {
+            let mut guard = self.running_profiles.write().await;
+            let mut dead: Vec<(String, Option<u16>)> = Vec::new();
+            guard.retain(|id, entry| {
+                if entry.handle.is_alive() {
+                    true
+                } else {
+                    dead.push((id.clone(), entry.relay_port));
+                    false
+                }
+            });
+            let diags = guard.values().map(RunningProfileEntry::to_diag).collect();
+            (diags, dead)
+        };
+
+        if !dead_relays.is_empty() {
+            let mut relays = self.proxy_relays.write().await;
+            for (profile_id, expected_port) in dead_relays {
+                let matches = match (relays.get(&profile_id), expected_port) {
+                    (Some(relay), Some(port)) => relay.listen_port() == port,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if matches {
+                    if let Some(relay) = relays.remove(&profile_id) {
+                        relay.shutdown();
+                    }
+                }
+            }
+        }
+
+        diags
     }
 
     /// Collect redacted snapshots of all active local proxy relays.
@@ -702,5 +732,113 @@ mod tests {
             resolve_root_from_exe(portable_exe),
             Some(PathBuf::from(r"D:\Tools\camoufox-manager"))
         );
+    }
+
+    #[tokio::test]
+    async fn running_profile_diags_reaps_matching_dead_relay_and_preserves_relaunched_relay() {
+        use crate::models::ProxyProtocol;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DeadProc;
+        impl ProcessHandle for DeadProc {
+            fn pid(&self) -> u32 {
+                99999
+            }
+            fn is_alive(&self) -> bool {
+                false
+            }
+            fn terminate(&self) -> AppResult<()> {
+                Ok(())
+            }
+        }
+
+        struct MockRelay {
+            port: u16,
+            stopped: Arc<AtomicBool>,
+        }
+        impl ProxyRelayHandle for MockRelay {
+            fn listen_port(&self) -> u16 {
+                self.port
+            }
+            fn upstream_diag(&self) -> RelayDiag {
+                RelayDiag {
+                    profile_id: "p".into(),
+                    listen_port: self.port,
+                    upstream_protocol: ProxyProtocol::Http,
+                    upstream_host: String::new(),
+                    upstream_port: 0,
+                    has_auth: false,
+                    active_connections: 0,
+                }
+            }
+            fn update_upstream(&self, _proxy: Option<Proxy>) -> AppResult<()> {
+                Ok(())
+            }
+            fn shutdown(&self) {
+                self.stopped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = AppPaths::from_root(tmp.path().to_path_buf());
+        let db = Database::open_in_memory().expect("db");
+        let state = AppState::from_parts(paths, db, "tok".into());
+
+        // Case 1: Dead profile with matching relay port -> pruned AND relay shut down.
+        let stopped_dead = Arc::new(AtomicBool::new(false));
+        state.running_profiles.write().await.insert(
+            "p-dead".into(),
+            RunningProfileEntry {
+                profile_id: "p-dead".into(),
+                profile_name: "Dead".into(),
+                engine: EngineType::Camoucat,
+                core_version: "159".into(),
+                window_class: "camou-prof-p-dead".into(),
+                debug_port: None,
+                ws_endpoint: None,
+                relay_port: Some(41001),
+                started_at: "2026-12-28T00:00:00Z".into(),
+                handle: Arc::new(DeadProc),
+            },
+        );
+        state.proxy_relays.write().await.insert(
+            "p-dead".into(),
+            Arc::new(MockRelay {
+                port: 41001,
+                stopped: Arc::clone(&stopped_dead),
+            }),
+        );
+
+        // Case 2: Dead entry whose relay_port (41002) differs from current relay (41999) -> preserve 41999.
+        let stopped_new = Arc::new(AtomicBool::new(false));
+        state.running_profiles.write().await.insert(
+            "p-relaunched".into(),
+            RunningProfileEntry {
+                profile_id: "p-relaunched".into(),
+                profile_name: "Relaunched".into(),
+                engine: EngineType::Camoucat,
+                core_version: "159".into(),
+                window_class: "camou-prof-p-relaunched".into(),
+                debug_port: None,
+                ws_endpoint: None,
+                relay_port: Some(41002),
+                started_at: "2026-12-28T00:00:00Z".into(),
+                handle: Arc::new(DeadProc),
+            },
+        );
+        state.proxy_relays.write().await.insert(
+            "p-relaunched".into(),
+            Arc::new(MockRelay {
+                port: 41999,
+                stopped: Arc::clone(&stopped_new),
+            }),
+        );
+
+        let diags = state.running_profile_diags().await;
+        assert!(diags.is_empty());
+        assert!(stopped_dead.load(Ordering::SeqCst));
+        assert!(!state.proxy_relays.read().await.contains_key("p-dead"));
+        assert!(!stopped_new.load(Ordering::SeqCst));
+        assert!(state.proxy_relays.read().await.contains_key("p-relaunched"));
     }
 }

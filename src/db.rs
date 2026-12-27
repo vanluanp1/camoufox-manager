@@ -21,6 +21,30 @@ pub struct ProfileFilter {
     pub search: Option<String>,
 }
 
+/// Atomic payload for `Database::apply_full_restore_tx`.
+///
+/// All deletes and inserts execute inside a single SQLite transaction so any failure
+/// (such as a dangling foreign key, unique path collision, or serialization error) rolls back
+/// cleanly, leaving live profiles, proxies, cores, settings, and backup history untouched.
+#[derive(Debug, Clone, Default)]
+pub struct FullRestorePlan {
+    pub proxies: Vec<Proxy>,
+    pub profiles: Vec<Profile>,
+    /// Existing stale host `(engine, version)` core rows to remove.
+    pub delete_cores: Vec<(EngineType, String)>,
+    /// Valid host-present cores from backup to upsert (normalized with `is_active = 0`;
+    /// activation is handled exclusively via `activate_cores`).
+    pub upsert_cores: Vec<CoreVersion>,
+    /// `(engine, version)` cores to activate (at most one per engine).
+    pub activate_cores: Vec<(EngineType, String)>,
+    /// Settings key/value pairs to upsert.
+    pub upsert_settings: Vec<(String, String)>,
+    /// Settings keys to delete (e.g., stale cross-OS core release cache keys).
+    pub delete_settings: Vec<String>,
+    /// Backup history entries to insert if their filename is not already present.
+    pub insert_missing_backups: Vec<BackupInfo>,
+}
+
 /// Result payload written back to SQLite after checking a proxy.
 #[derive(Debug, Clone)]
 pub struct ProxyCheckUpdate {
@@ -124,33 +148,7 @@ impl Database {
 
     pub fn create_profile(&self, profile: &Profile) -> AppResult<()> {
         let conn = self.lock()?;
-        let fp_json = serde_json::to_string(&profile.fingerprint)?;
-        let tags_json = serde_json::to_string(&profile.tags)?;
-
-        conn.execute(
-            "INSERT INTO profiles (
-                id, name, engine, os_target, core_policy, pinned_core_version,
-                fingerprint_json, proxy_id, group_name, tags_json, notes,
-                user_data_rel_path, last_launched_at, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                profile.id,
-                profile.name,
-                profile.engine.as_str(),
-                profile.os_target.as_str(),
-                profile.core_policy.as_str(),
-                profile.pinned_core_version,
-                fp_json,
-                profile.proxy_id,
-                profile.group_name,
-                tags_json,
-                profile.notes,
-                profile.user_data_rel_path,
-                profile.last_launched_at,
-                profile.created_at,
-                profile.updated_at,
-            ],
-        )?;
+        insert_profile_stmt(&conn, profile)?;
         Ok(())
     }
 
@@ -446,35 +444,7 @@ impl Database {
 
     pub fn upsert_core_version(&self, core: &CoreVersion) -> AppResult<()> {
         let conn = self.lock()?;
-        let size_bytes = i64::try_from(core.size_bytes).unwrap_or(i64::MAX);
-        let metadata_json = serde_json::to_string(&core.metadata)?;
-
-        conn.execute(
-            "INSERT INTO core_versions (
-                engine, version, channel, rel_path, binary_rel_path,
-                sha256, size_bytes, is_active, installed_at, metadata_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-            ON CONFLICT(engine, version) DO UPDATE SET
-                channel = excluded.channel,
-                rel_path = excluded.rel_path,
-                binary_rel_path = excluded.binary_rel_path,
-                sha256 = excluded.sha256,
-                size_bytes = excluded.size_bytes,
-                installed_at = excluded.installed_at,
-                metadata_json = excluded.metadata_json",
-            params![
-                core.engine.as_str(),
-                core.version,
-                core.channel,
-                core.rel_path,
-                core.binary_rel_path,
-                core.sha256,
-                size_bytes,
-                i32::from(core.is_active),
-                core.installed_at,
-                metadata_json,
-            ],
-        )?;
+        upsert_core_version_stmt(&conn, core)?;
         Ok(())
     }
 
@@ -710,11 +680,169 @@ impl Database {
         )?;
         Ok(affected > 0)
     }
+
+    // ========================================================================
+    // Atomic Full Restore Transaction
+    // ========================================================================
+
+    /// Atomically replace live profiles and proxies and synchronize cores, settings, and backup
+    /// history inside a single SQLite transaction. Any error rolls back completely, preserving
+    /// every pre-existing live record.
+    pub fn apply_full_restore_tx(&self, plan: &FullRestorePlan) -> AppResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        // Delete profiles before proxies to satisfy foreign key constraints.
+        tx.execute("DELETE FROM profiles", [])?;
+        tx.execute("DELETE FROM proxies", [])?;
+
+        for (engine, version) in &plan.delete_cores {
+            tx.execute(
+                "DELETE FROM core_versions WHERE engine = ?1 AND version = ?2",
+                params![engine.as_str(), version],
+            )?;
+        }
+
+        for proxy in &plan.proxies {
+            insert_proxy_stmt(&tx, proxy)?;
+        }
+
+        for profile in &plan.profiles {
+            insert_profile_stmt(&tx, profile)?;
+        }
+
+        for core in &plan.upsert_cores {
+            let mut normalized = core.clone();
+            normalized.is_active = false;
+            upsert_core_version_stmt(&tx, &normalized)?;
+        }
+
+        for (engine, version) in &plan.activate_cores {
+            tx.execute(
+                "UPDATE core_versions SET is_active = 0 WHERE engine = ?1",
+                params![engine.as_str()],
+            )?;
+            tx.execute(
+                "UPDATE core_versions SET is_active = 1 WHERE engine = ?1 AND version = ?2",
+                params![engine.as_str(), version],
+            )?;
+        }
+
+        let now = now_rfc3339();
+        for (key, value) in &plan.upsert_settings {
+            tx.execute(
+                "INSERT INTO settings (key, value, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value = excluded.value,
+                     updated_at = excluded.updated_at",
+                params![key, value, now],
+            )?;
+        }
+
+        for key in &plan.delete_settings {
+            tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        }
+
+        for bak in &plan.insert_missing_backups {
+            insert_backup_ignore_stmt(&tx, bak)?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 // ============================================================================
 // Row Mappers
 // ============================================================================
+
+fn insert_profile_stmt(conn: &Connection, profile: &Profile) -> AppResult<usize> {
+    let fp_json = serde_json::to_string(&profile.fingerprint)?;
+    let tags_json = serde_json::to_string(&profile.tags)?;
+    let affected = conn.execute(
+        "INSERT INTO profiles (
+            id, name, engine, os_target, core_policy, pinned_core_version,
+            fingerprint_json, proxy_id, group_name, tags_json, notes,
+            user_data_rel_path, last_launched_at, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            profile.id,
+            profile.name,
+            profile.engine.as_str(),
+            profile.os_target.as_str(),
+            profile.core_policy.as_str(),
+            profile.pinned_core_version,
+            fp_json,
+            profile.proxy_id,
+            profile.group_name,
+            tags_json,
+            profile.notes,
+            profile.user_data_rel_path,
+            profile.last_launched_at,
+            profile.created_at,
+            profile.updated_at,
+        ],
+    )?;
+    Ok(affected)
+}
+
+fn upsert_core_version_stmt(conn: &Connection, core: &CoreVersion) -> AppResult<usize> {
+    let size_bytes = i64::try_from(core.size_bytes).unwrap_or(i64::MAX);
+    let metadata_json = serde_json::to_string(&core.metadata)?;
+    let affected = conn.execute(
+        "INSERT INTO core_versions (
+            engine, version, channel, rel_path, binary_rel_path,
+            sha256, size_bytes, is_active, installed_at, metadata_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT(engine, version) DO UPDATE SET
+            channel = excluded.channel,
+            rel_path = excluded.rel_path,
+            binary_rel_path = excluded.binary_rel_path,
+            sha256 = excluded.sha256,
+            size_bytes = excluded.size_bytes,
+            installed_at = excluded.installed_at,
+            metadata_json = excluded.metadata_json",
+        params![
+            core.engine.as_str(),
+            core.version,
+            core.channel,
+            core.rel_path,
+            core.binary_rel_path,
+            core.sha256,
+            size_bytes,
+            i32::from(core.is_active),
+            core.installed_at,
+            metadata_json,
+        ],
+    )?;
+    Ok(affected)
+}
+
+fn insert_backup_ignore_stmt(conn: &Connection, backup: &BackupInfo) -> rusqlite::Result<usize> {
+    let profile_count = i64::try_from(backup.profile_count).unwrap_or(i64::MAX);
+    let size_bytes = i64::try_from(backup.size_bytes).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT OR IGNORE INTO backup_history (
+            id, filename, mode, profile_count, size_bytes, encrypted,
+            exclude_cache, cross_os_cookies, source_os, sha256, notes, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            backup.id,
+            backup.filename,
+            backup.mode.as_str(),
+            profile_count,
+            size_bytes,
+            i32::from(backup.encrypted),
+            i32::from(backup.exclude_cache),
+            i32::from(backup.cross_os_cookies),
+            backup.source_os,
+            backup.sha256,
+            backup.notes,
+            backup.created_at,
+        ],
+    )
+}
 
 fn insert_proxy_stmt(conn: &Connection, proxy: &Proxy) -> rusqlite::Result<usize> {
     let latency: Option<i64> = proxy.latency_ms.and_then(|v| i64::try_from(v).ok());
@@ -1161,5 +1289,85 @@ mod tests {
         let restored = Database::open(&bak_path).expect("open backup db");
         let fetched = restored.get_profile_required(&p.id).expect("read backup");
         assert_eq!(fetched.name, p.name);
+    }
+
+    #[test]
+    fn apply_full_restore_tx_rolls_back_atomically_on_fk_failure() {
+        let db = Database::open_in_memory().expect("open");
+
+        let live_proxy = sample_proxy();
+        db.create_proxy(&live_proxy).expect("live proxy");
+        let live_p1 = sample_profile(EngineType::Camoucat, Some(live_proxy.id.clone()));
+        let live_p2 = sample_profile(EngineType::Chromium, None);
+        db.create_profile(&live_p1).expect("live p1");
+        db.create_profile(&live_p2).expect("live p2");
+        db.set_setting_raw("custom_key", "live_value")
+            .expect("live setting");
+
+        // Build a corrupted restore plan: 1 valid profile + 1 profile with dangling proxy_id.
+        let valid_restored = sample_profile(EngineType::Camoucat, None);
+        let broken_restored = sample_profile(
+            EngineType::Chromium,
+            Some("missing-proxy-fk-id".to_string()),
+        );
+        let plan = FullRestorePlan {
+            proxies: Vec::new(),
+            profiles: vec![valid_restored, broken_restored],
+            upsert_settings: vec![("custom_key".to_string(), "corrupted_value".to_string())],
+            ..Default::default()
+        };
+
+        let err = db
+            .apply_full_restore_tx(&plan)
+            .expect_err("dangling proxy_id must fail with FK constraint");
+        assert!(matches!(err, AppError::Database(_)));
+
+        // Every pre-existing live record MUST be completely preserved.
+        let remaining_profiles = db.list_profiles(None).expect("list profiles");
+        assert_eq!(remaining_profiles.len(), 2);
+        assert!(db.get_profile(&live_p1.id).expect("p1").is_some());
+        assert!(db.get_profile(&live_p2.id).expect("p2").is_some());
+        assert!(db.get_proxy(&live_proxy.id).expect("proxy").is_some());
+        assert_eq!(
+            db.get_setting_raw("custom_key")
+                .expect("setting")
+                .as_deref(),
+            Some("live_value")
+        );
+    }
+
+    #[test]
+    fn apply_full_restore_tx_commits_valid_restore_cleanly() {
+        let db = Database::open_in_memory().expect("open");
+
+        let old_profile = sample_profile(EngineType::Camoucat, None);
+        db.create_profile(&old_profile).expect("old profile");
+        db.set_setting_raw("core_etag_camoucat", "stale-etag")
+            .expect("etag");
+
+        let new_proxy = sample_proxy();
+        let new_profile = sample_profile(EngineType::Chromium, Some(new_proxy.id.clone()));
+        let plan = FullRestorePlan {
+            proxies: vec![new_proxy.clone()],
+            profiles: vec![new_profile.clone()],
+            upsert_settings: vec![("restored_key".to_string(), "ok".to_string())],
+            delete_settings: vec!["core_etag_camoucat".to_string()],
+            ..Default::default()
+        };
+
+        db.apply_full_restore_tx(&plan).expect("commit restore");
+
+        let profiles = db.list_profiles(None).expect("profiles");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, new_profile.id);
+        assert_eq!(db.list_proxies().expect("proxies").len(), 1);
+        assert_eq!(
+            db.get_setting_raw("restored_key").expect("key").as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            db.get_setting_raw("core_etag_camoucat").expect("deleted"),
+            None
+        );
     }
 }

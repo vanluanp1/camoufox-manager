@@ -1085,7 +1085,7 @@ mod tests {
         assert_eq!(updated.profile.fingerprint.os, OsTarget::Linux);
         assert_eq!(updated.profile.fingerprint.platform, "Linux x86_64");
 
-        // 2. Update os_target WITH stale Windows fingerprint -> fingerprint.os coerced to macos
+        // 2. Update os_target WITH stale Windows fingerprint -> rejected with 400 Bad Request
         let stale_payload = serde_json::json!({
             "os_target": "macos",
             "fingerprint": created.profile.fingerprint,
@@ -1104,15 +1104,7 @@ mod tests {
             )
             .await
             .expect("resp");
-        assert_eq!(coerce_resp.status(), StatusCode::OK);
-        let coerced: ProfileView = serde_json::from_slice(
-            &to_bytes(coerce_resp.into_body(), 1024 * 1024)
-                .await
-                .expect("b"),
-        )
-        .expect("parse");
-        assert_eq!(coerced.profile.os_target, OsTarget::Macos);
-        assert_eq!(coerced.profile.fingerprint.os, OsTarget::Macos);
+        assert_eq!(coerce_resp.status(), StatusCode::BAD_REQUEST);
 
         // 3. Randomize-fp with explicit os_target override -> generates MacIntel fingerprint
         let rand_resp = app

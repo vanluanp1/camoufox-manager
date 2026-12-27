@@ -740,20 +740,24 @@ pub fn spawn_exit_watcher(
                 continue;
             }
 
-            // Only clean up if the currently registered entry still matches our watched PID
-            // (guards against racing with an immediate stop + re-launch of the same profile).
-            let removed_matching = {
+            // Clean up our matching running_profiles entry if still present.
+            // If `running_profiles` has `None` (e.g. an external exit was already pruned by
+            // `running_profile_diags()` before this tick), we still check `proxy_relays` below
+            // guarded strictly by `watched_relay_port` so a stale watcher never touches a
+            // relaunched profile's new relay, while never leaking our dead process's relay.
+            let should_cleanup_relay = {
                 let mut running = state.running_profiles.write().await;
                 match running.get(&profile_id) {
                     Some(entry) if entry.handle.pid() == watched_pid => {
                         running.remove(&profile_id);
                         true
                     }
-                    None | Some(_) => false,
+                    None => true,
+                    Some(_) => false,
                 }
             };
 
-            if removed_matching {
+            if should_cleanup_relay {
                 let relay = {
                     let mut relays = state.proxy_relays.write().await;
                     let matches_port = relays
@@ -1111,5 +1115,70 @@ mod tests {
             "stale exit watcher MUST NOT shut down a relaunched profile's relay"
         );
         assert!(state.proxy_relays.read().await.contains_key("prof-race"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_watcher_cleans_relay_when_diagnostics_pruned_dead_entry_first() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = AppPaths::from_root(tmp.path().to_path_buf());
+        let db = Database::open_in_memory().expect("db");
+        let state = Arc::new(AppState::from_parts(paths, db, "tok".to_string()));
+
+        let spec = sleep_spec("30");
+        let proc = spawn_from_spec(&spec, Some("camou-prof-prune")).expect("spawn");
+        let relay_stopped = Arc::new(AtomicBool::new(false));
+        let mock_relay: Arc<dyn ProxyRelayHandle> = Arc::new(MockRelay {
+            port: 43585,
+            stopped: Arc::clone(&relay_stopped),
+        });
+
+        {
+            let mut running = state.running_profiles.write().await;
+            running.insert(
+                "prof-prune".to_string(),
+                RunningProfileEntry {
+                    profile_id: "prof-prune".to_string(),
+                    profile_name: "Prune Test".to_string(),
+                    engine: EngineType::Camoucat,
+                    core_version: "159.0".to_string(),
+                    window_class: "camou-prof-prune".to_string(),
+                    debug_port: None,
+                    ws_endpoint: None,
+                    relay_port: Some(43585),
+                    started_at: now_rfc3339(),
+                    handle: Arc::clone(&proc) as Arc<dyn ProcessHandle>,
+                },
+            );
+        }
+        {
+            let mut relays = state.proxy_relays.write().await;
+            relays.insert("prof-prune".to_string(), mock_relay);
+        }
+
+        let watcher = spawn_exit_watcher(
+            Arc::clone(&state),
+            "prof-prune".to_string(),
+            Arc::clone(&proc),
+            Some(43585),
+        );
+
+        // Simulate external kill + immediate `GET /api/diagnostics` pruning `running_profiles`
+        // BEFORE the 500ms exit watcher tick fires.
+        proc.terminate().expect("external terminate");
+        let diags = state.running_profile_diags().await;
+        assert!(diags.is_empty());
+        assert!(state.running_profiles.read().await.is_empty());
+
+        tokio::time::timeout(Duration::from_secs(5), watcher)
+            .await
+            .expect("watcher completes")
+            .expect("watcher join");
+
+        assert!(
+            relay_stopped.load(Ordering::SeqCst),
+            "watcher must still shut down the dead profile's matching relay after diagnostics pruned running_profiles"
+        );
+        assert!(state.proxy_relays.read().await.is_empty());
     }
 }

@@ -108,10 +108,35 @@ pub fn parse_proxy_line(line: &str) -> AppResult<ParsedProxy> {
         return parse_scheme_proxy(trimmed);
     }
 
-    // Prefer `host:port:user:pass` BEFORE `rsplit_once('@')` when the first two colon-delimited
-    // segments are a valid host (without `@`) and numeric port, so passwords containing `@`
-    // (e.g. `1.2.3.4:8080:alice:p@ssword`) are never misparsed as `user:pass@host:port`.
-    if !trimmed.starts_with('[') {
+    // Prefer `host:port:user:pass` and `[ipv6]:port[:user:pass]` BEFORE `rsplit_once('@')`
+    // when the leading host + numeric port are valid, so passwords containing `@`
+    // (e.g. `1.2.3.4:8080:alice:p@ssword` or `[::1]:8081:u:p@ss`) are never misparsed as
+    // `user:pass@host:port`.
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ipv6, tail)) = rest.split_once(']') {
+            if let Some(after_colon) = tail.strip_prefix(':') {
+                if let Ok(host) = validate_ipv6_host(ipv6) {
+                    let parts: Vec<&str> = after_colon.splitn(3, ':').collect();
+                    if matches!(parts.len(), 1 | 3) {
+                        if let Ok(port) = parse_valid_port(parts[0]) {
+                            let (username, password) = if parts.len() == 3 {
+                                (non_empty_opt(parts[1]), non_empty_opt(parts[2]))
+                            } else {
+                                (None, None)
+                            };
+                            return Ok(ParsedProxy {
+                                protocol: ProxyProtocol::Http,
+                                host,
+                                port,
+                                username,
+                                password,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    } else {
         let parts: Vec<&str> = trimmed.splitn(4, ':').collect();
         if parts.len() == 4 && !parts[0].contains('@') {
             if let (Ok(host), Ok(port)) = (validate_host(parts[0]), parse_valid_port(parts[1])) {
@@ -852,6 +877,26 @@ mod tests {
         assert_eq!(p9.username.as_deref(), Some("u"));
         assert_eq!(p9.password.as_deref(), Some("p"));
         assert_eq!(p9.to_proxy(None).name, "http://[2001:db8::1]:8080");
+
+        let p9b = parse_proxy_line("[::1]:8081:u:p@ss").expect("bracketed ipv6 @ in pass");
+        assert_eq!(p9b.protocol, ProxyProtocol::Http);
+        assert_eq!(p9b.host, "::1");
+        assert_eq!(p9b.port, 8081);
+        assert_eq!(p9b.username.as_deref(), Some("u"));
+        assert_eq!(p9b.password.as_deref(), Some("p@ss"));
+
+        let p9c = parse_proxy_line("[2001:db8::1]:8082:u:p@ss:123")
+            .expect("bracketed ipv6 @ and : in pass");
+        assert_eq!(p9c.host, "2001:db8::1");
+        assert_eq!(p9c.port, 8082);
+        assert_eq!(p9c.username.as_deref(), Some("u"));
+        assert_eq!(p9c.password.as_deref(), Some("p@ss:123"));
+
+        let p9d = parse_proxy_line("u2:p2@[::1]:8080").expect("user:pass@[ipv6]:port");
+        assert_eq!(p9d.host, "::1");
+        assert_eq!(p9d.port, 8080);
+        assert_eq!(p9d.username.as_deref(), Some("u2"));
+        assert_eq!(p9d.password.as_deref(), Some("p2"));
 
         // Passwords containing `@`, `#`, `?`, `:` across colon-separated and scheme formats
         let p10 = parse_proxy_line("1.2.3.4:8080:alice:p@ssword").expect("colon format @ in pass");

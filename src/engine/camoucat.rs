@@ -102,7 +102,11 @@ impl BrowserEngine for CamoucatEngine {
 
         #[cfg(target_os = "linux")]
         if !ctx.window_class.trim().is_empty() {
+            // Pass both --class (X11 WM_CLASS) and --name (GTK3/Wayland app_id);
+            // MOZ_APP_REMOTINGNAME is also set in env below for Gecko Wayland xdg_toplevel.app_id.
             args.push("--class".to_string());
+            args.push(ctx.window_class.clone());
+            args.push("--name".to_string());
             args.push(ctx.window_class.clone());
         }
 
@@ -150,6 +154,11 @@ impl BrowserEngine for CamoucatEngine {
 
         let mut env = HashMap::new();
         let mut total_env_bytes = 0usize;
+
+        #[cfg(target_os = "linux")]
+        if !ctx.window_class.trim().is_empty() {
+            env.insert("MOZ_APP_REMOTINGNAME".to_string(), ctx.window_class.clone());
+        }
 
         if !config_map.is_empty() {
             let chunks = crate::fingerprint::chunk_camou_env(
@@ -498,6 +507,39 @@ mod tests {
         assert_eq!(
             blank_spec.args.last().map(String::as_str),
             Some("about:blank")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_launch_sets_class_name_and_remotingname_for_wayland_and_x11() {
+        let engine = CamoucatEngine;
+        let ctx = sample_context(None, None);
+        let spec = engine.build_launch_spec(&ctx).expect("build spec");
+
+        let class_idx = spec
+            .args
+            .iter()
+            .position(|a| a == "--class")
+            .expect("--class present");
+        assert_eq!(
+            spec.args.get(class_idx + 1).map(String::as_str),
+            Some("camou-prof-prof-camou-1")
+        );
+
+        let name_idx = spec
+            .args
+            .iter()
+            .position(|a| a == "--name")
+            .expect("--name present");
+        assert_eq!(
+            spec.args.get(name_idx + 1).map(String::as_str),
+            Some("camou-prof-prof-camou-1")
+        );
+
+        assert_eq!(
+            spec.env.get("MOZ_APP_REMOTINGNAME").map(String::as_str),
+            Some("camou-prof-prof-camou-1")
         );
     }
 

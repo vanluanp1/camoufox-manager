@@ -1052,6 +1052,13 @@ code {
   color: var(--text-muted);
 }
 
+.backup-filename {
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .row-actions {
   display: inline-flex;
   align-items: center;
@@ -1915,6 +1922,20 @@ code {
   .row-actions .btn-icon svg {
     width: 13px;
     height: 13px;
+  }
+  .grid-2-asym {
+    grid-template-columns: minmax(290px, 340px) minmax(0, 1fr);
+    gap: 12px;
+  }
+  #backups-table .backup-filename {
+    max-width: 155px;
+  }
+  #backups-table .tag-list {
+    max-width: 132px;
+  }
+  #backups-table td:nth-child(4) {
+    white-space: normal;
+    line-height: 1.3;
   }
 }
 
