@@ -36,12 +36,17 @@ pub struct SyncTilerViewState {
     pub broadcast_url: String,
     pub show_debug_launcher: bool,
     pub initialized_from_settings: bool,
+    pub grid_dims_dirty: bool,
     pub grid_gap_dirty: bool,
     pub jitter_dirty: bool,
 }
 
 impl SyncTilerViewState {
     pub fn apply_settings_defaults(&mut self, settings: &AppSettings) {
+        if !self.grid_dims_dirty {
+            self.cols = settings.default_grid_cols;
+            self.rows = settings.default_grid_rows;
+        }
         if !self.grid_gap_dirty {
             self.gap = settings.default_grid_gap;
         }
@@ -71,6 +76,7 @@ impl Default for SyncTilerViewState {
             broadcast_url: "https://browserscan.net".to_string(),
             show_debug_launcher: false,
             initialized_from_settings: false,
+            grid_dims_dirty: false,
             grid_gap_dirty: false,
             jitter_dirty: false,
         }
@@ -80,11 +86,7 @@ impl Default for SyncTilerViewState {
 impl CamoufoxApp {
     pub fn render_sync_tiler_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         if !self.sync_ui.initialized_from_settings {
-            self.sync_ui.gap = self.settings.default_grid_gap;
-            self.sync_ui.jitter_min_ms = self.settings.default_jitter_min_ms;
-            self.sync_ui.jitter_max_ms = self.settings.default_jitter_max_ms;
-            self.sync_ui.click_jitter_px = self.settings.default_click_jitter_px;
-            self.sync_ui.initialized_from_settings = true;
+            self.sync_ui.apply_settings_defaults(&self.settings);
         }
 
         let wide = ui.available_width() >= 920.0;
@@ -231,6 +233,7 @@ impl CamoufoxApp {
                 if theme::segmented_button(ui, "Auto", is_auto).clicked() {
                     self.sync_ui.cols = 0;
                     self.sync_ui.rows = 0;
+                    self.sync_ui.grid_dims_dirty = true;
                 }
                 if theme::segmented_button(
                     ui,
@@ -241,6 +244,7 @@ impl CamoufoxApp {
                 {
                     self.sync_ui.cols = 2;
                     self.sync_ui.rows = 2;
+                    self.sync_ui.grid_dims_dirty = true;
                 }
                 if theme::segmented_button(
                     ui,
@@ -251,6 +255,7 @@ impl CamoufoxApp {
                 {
                     self.sync_ui.cols = 3;
                     self.sync_ui.rows = 2;
+                    self.sync_ui.grid_dims_dirty = true;
                 }
                 if theme::segmented_button(
                     ui,
@@ -261,6 +266,7 @@ impl CamoufoxApp {
                 {
                     self.sync_ui.cols = 4;
                     self.sync_ui.rows = 2;
+                    self.sync_ui.grid_dims_dirty = true;
                 }
             });
 
@@ -269,10 +275,20 @@ impl CamoufoxApp {
             // Cols / Rows / Gap drag values
             ui.horizontal_wrapped(|ui| {
                 ui.label(theme::muted_text("Cột (0=Auto):", 12.0));
-                ui.add(egui::DragValue::new(&mut self.sync_ui.cols).range(0..=12));
+                if ui
+                    .add(egui::DragValue::new(&mut self.sync_ui.cols).range(0..=12))
+                    .changed()
+                {
+                    self.sync_ui.grid_dims_dirty = true;
+                }
                 ui.add_space(8.0);
                 ui.label(theme::muted_text("Hàng (0=Auto):", 12.0));
-                ui.add(egui::DragValue::new(&mut self.sync_ui.rows).range(0..=12));
+                if ui
+                    .add(egui::DragValue::new(&mut self.sync_ui.rows).range(0..=12))
+                    .changed()
+                {
+                    self.sync_ui.grid_dims_dirty = true;
+                }
                 ui.add_space(8.0);
                 ui.label(theme::muted_text("Gap (px):", 12.0));
                 if ui
@@ -923,5 +939,37 @@ impl CamoufoxApp {
             let _ = tx.send(GuiEvent::SyncBroadcastDone(res));
             ctx_clone.request_repaint();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_settings_defaults_syncs_grid_dimensions_until_user_edits() {
+        let mut view = SyncTilerViewState::default();
+        let mut settings = AppSettings {
+            default_grid_cols: 3,
+            default_grid_rows: 2,
+            default_grid_gap: 12,
+            ..Default::default()
+        };
+
+        view.apply_settings_defaults(&settings);
+        assert_eq!(view.cols, 3);
+        assert_eq!(view.rows, 2);
+        assert_eq!(view.gap, 12);
+        assert!(view.initialized_from_settings);
+
+        // Once user edits cols/rows, subsequent settings refreshes must not overwrite them.
+        view.cols = 4;
+        view.rows = 1;
+        view.grid_dims_dirty = true;
+        settings.default_grid_cols = 2;
+        settings.default_grid_rows = 2;
+        view.apply_settings_defaults(&settings);
+        assert_eq!(view.cols, 4);
+        assert_eq!(view.rows, 1);
     }
 }

@@ -108,6 +108,24 @@ pub fn parse_proxy_line(line: &str) -> AppResult<ParsedProxy> {
         return parse_scheme_proxy(trimmed);
     }
 
+    // Prefer `host:port:user:pass` BEFORE `rsplit_once('@')` when the first two colon-delimited
+    // segments are a valid host (without `@`) and numeric port, so passwords containing `@`
+    // (e.g. `1.2.3.4:8080:alice:p@ssword`) are never misparsed as `user:pass@host:port`.
+    if !trimmed.starts_with('[') {
+        let parts: Vec<&str> = trimmed.splitn(4, ':').collect();
+        if parts.len() == 4 && !parts[0].contains('@') {
+            if let (Ok(host), Ok(port)) = (validate_host(parts[0]), parse_valid_port(parts[1])) {
+                return Ok(ParsedProxy {
+                    protocol: ProxyProtocol::Http,
+                    host,
+                    port,
+                    username: non_empty_opt(parts[2]),
+                    password: non_empty_opt(parts[3]),
+                });
+            }
+        }
+    }
+
     if let Some((creds, host_port)) = trimmed.rsplit_once('@') {
         let (username, password) = split_credentials(creds)?;
         let (host, port) = parse_host_port(host_port)?;
@@ -240,56 +258,71 @@ fn parse_scheme_proxy(raw: &str) -> AppResult<ParsedProxy> {
     };
     let protocol = ProxyProtocol::from_str(scheme_raw)?;
 
+    // Detect raw unencoded URL delimiter characters (`#`, `?`, `/`) inside credentials before `@`
+    // (e.g. `socks5://bob:p#ss@10.0.0.2:1080`). `url::Url::parse` would truncate at `#`/`?` into
+    // fragment/query and misparse the password as a port! Skip straight to the fallback parser.
+    let creds_have_raw_delims = remainder
+        .rsplit_once('@')
+        .is_some_and(|(creds, _)| creds.contains(['#', '?', '/']));
+
     // First try standard RFC 3986 URL parsing (handles percent-encoded credentials & IPv6 cleanly).
-    if let Ok(url) = url::Url::parse(raw) {
-        if let Some(host_raw) = url.host_str() {
-            let port_opt = url.port().or_else(|| {
-                // `url::Url::port()` returns `None` when the port equals the scheme's default
-                // (e.g. `:80`, `:443`). Only accept the default when `:port` was explicitly written.
-                if matches!(protocol, ProxyProtocol::Http | ProxyProtocol::Https)
-                    && authority_has_explicit_port(remainder)
-                {
-                    url.port_or_known_default()
-                } else {
-                    None
-                }
-            });
-            if let Some(port) = port_opt {
-                if port == 0 {
-                    return Err(AppError::BadRequest("proxy port must be > 0".into()));
-                }
-                let host = if let Some(inner) =
-                    host_raw.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-                {
-                    validate_ipv6_host(inner)?
-                } else {
-                    validate_host(host_raw)?
-                };
-                let username = non_empty_opt(url.username()).map(percent_decode_simple);
-                let password = url
-                    .password()
-                    .and_then(non_empty_opt)
-                    .map(percent_decode_simple);
-                return Ok(ParsedProxy {
-                    protocol,
-                    host,
-                    port,
-                    username,
-                    password,
+    if !creds_have_raw_delims {
+        if let Ok(url) = url::Url::parse(raw) {
+            if let Some(host_raw) = url.host_str() {
+                let port_opt = url.port().or_else(|| {
+                    // `url::Url::port()` returns `None` when the port equals the scheme's default
+                    // (e.g. `:80`, `:443`). Only accept the default when `:port` was explicitly written.
+                    if matches!(protocol, ProxyProtocol::Http | ProxyProtocol::Https)
+                        && authority_has_explicit_port(remainder)
+                    {
+                        url.port_or_known_default()
+                    } else {
+                        None
+                    }
                 });
+                if let Some(port) = port_opt {
+                    if port == 0 {
+                        return Err(AppError::BadRequest("proxy port must be > 0".into()));
+                    }
+                    let host = if let Some(inner) =
+                        host_raw.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                    {
+                        validate_ipv6_host(inner)?
+                    } else {
+                        validate_host(host_raw)?
+                    };
+                    let username = non_empty_opt(url.username()).map(percent_decode_simple);
+                    let password = url
+                        .password()
+                        .and_then(non_empty_opt)
+                        .map(percent_decode_simple);
+                    return Ok(ParsedProxy {
+                        protocol,
+                        host,
+                        port,
+                        username,
+                        password,
+                    });
+                }
+                return Err(AppError::BadRequest("proxy missing :port".into()));
             }
-            return Err(AppError::BadRequest("proxy missing :port".into()));
         }
     }
 
-    // Fallback parser for raw unencoded special characters (e.g. `@`, `#`) in passwords.
-    let authority = remainder.split(['/', '?', '#']).next().unwrap_or(remainder);
-    let (username, password, host_port) = if let Some((creds, hp)) = authority.rsplit_once('@') {
+    // Fallback parser for raw unencoded special characters (e.g. `@`, `#`, `?`, `/`) in passwords.
+    // Split on the LAST `@` FIRST so `#`/`?`/`/` inside the password are preserved intact, then
+    // strip any trailing path/query/fragment only from `host_port`.
+    let (username, password, raw_host_port) = if let Some((creds, hp)) = remainder.rsplit_once('@')
+    {
         let (u, p) = split_credentials(creds)?;
         (u, p, hp)
     } else {
-        (None, None, authority)
+        (None, None, remainder)
     };
+    let host_port = raw_host_port
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(raw_host_port);
     let (host, port) = parse_host_port(host_port)?;
 
     Ok(ParsedProxy {
@@ -819,6 +852,41 @@ mod tests {
         assert_eq!(p9.username.as_deref(), Some("u"));
         assert_eq!(p9.password.as_deref(), Some("p"));
         assert_eq!(p9.to_proxy(None).name, "http://[2001:db8::1]:8080");
+
+        // Passwords containing `@`, `#`, `?`, `:` across colon-separated and scheme formats
+        let p10 = parse_proxy_line("1.2.3.4:8080:alice:p@ssword").expect("colon format @ in pass");
+        assert_eq!(p10.protocol, ProxyProtocol::Http);
+        assert_eq!(p10.host, "1.2.3.4");
+        assert_eq!(p10.port, 8080);
+        assert_eq!(p10.username.as_deref(), Some("alice"));
+        assert_eq!(p10.password.as_deref(), Some("p@ssword"));
+
+        let p11 =
+            parse_proxy_line("1.2.3.5:8080:bob:p@ss:1234").expect("colon format @ and : in pass");
+        assert_eq!(p11.host, "1.2.3.5");
+        assert_eq!(p11.port, 8080);
+        assert_eq!(p11.username.as_deref(), Some("bob"));
+        assert_eq!(p11.password.as_deref(), Some("p@ss:1234"));
+
+        let p12 = parse_proxy_line("socks5://bob:p#ss@10.0.0.2:1080").expect("socks5 raw #");
+        assert_eq!(p12.protocol, ProxyProtocol::Socks5);
+        assert_eq!(p12.host, "10.0.0.2");
+        assert_eq!(p12.port, 1080);
+        assert_eq!(p12.username.as_deref(), Some("bob"));
+        assert_eq!(p12.password.as_deref(), Some("p#ss"));
+
+        let p13 = parse_proxy_line("http://bob:1234#pass@10.0.0.2:8080").expect("http numeric+#");
+        assert_eq!(p13.protocol, ProxyProtocol::Http);
+        assert_eq!(p13.host, "10.0.0.2");
+        assert_eq!(p13.port, 8080);
+        assert_eq!(p13.username.as_deref(), Some("bob"));
+        assert_eq!(p13.password.as_deref(), Some("1234#pass"));
+
+        let p14 = parse_proxy_line("http://bob:p?ss/1@10.0.0.3:8080/").expect("http raw ? and /");
+        assert_eq!(p14.host, "10.0.0.3");
+        assert_eq!(p14.port, 8080);
+        assert_eq!(p14.username.as_deref(), Some("bob"));
+        assert_eq!(p14.password.as_deref(), Some("p?ss/1"));
 
         assert!(parse_proxy_line("").is_err());
         assert!(parse_proxy_line("host-without-port").is_err());

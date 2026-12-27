@@ -8,6 +8,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.1.1] - 2026-12-27
+
+### Security
+* **Full Restore Path Escape & Staging Hardening (`src/backup.rs`):** Enforced strict `profiles/<safe_id>` direct-child path validation (`validate_safe_profile_id` + `resolve_profile_dir_strict`) before deleting or moving profile directories during Full Restore, added unique `.restore-stage-<uuid>` staging with automatic rollback cleanup on failure, and cleared host-specific `core_remote_*` / `core_etag_*` metadata on cross-OS restore.
+* **Chained-Symlink Tar Extraction Guard (`src/core_manager.rs`):** Added ancestor symlink validation (`ensure_no_symlink_ancestors`) in `extract_tar_safe` to prevent tar archives from escaping `dest_dir` through intermediate symlinked directories.
+* **Persisted Chromium `extra_args` Validation (`src/engine/mod.rs`, `src/engine/chromium.rs`, `src/lib.rs`):** Unified CLI flag blocklists into `engine::validate_extra_args` and enforced validation both at profile creation/update and inside `ChromiumEngine::build_launch_spec` so stored `fingerprint.chromium.extra_args` cannot inject `--remote-debugging-port`, `--proxy-server`, `--no-proxy-server`, `--proxy-auto-detect`, `--host-resolver-rules`, or `--force-webrtc-ip-handling-policy`.
+* **HTTPS Upstream Proxy TLS Encryption (`src/proxy_relay.rs`):** Wrapped `ProxyProtocol::Https` upstream connections (both `CONNECT` tunnels and plain HTTP forwarding) in `tokio-rustls` + `rustls` (`ring`) + `webpki-roots` TLS so `Proxy-Authorization` headers and target hostnames are never transmitted in plaintext over HTTPS proxy links.
+* **Expanded Loopback IPv6 & HTTP MCP JSON-RPC Compliance (`src/api.rs`, `src/mcp.rs`):** Updated `is_loopback_hostname` to parse `std::net::IpAddr::is_loopback()` (supporting expanded IPv6 `[0000:...:0001]` and `127.0.0.2`), returned standard JSON-RPC `-32700` parse errors on malformed `/mcp` JSON payloads, and returned JSON-RPC `-32600` when a `notifications/*` request erroneously includes an `id`.
+
+### Fixed
+* **Proxy Line Parser Edge Cases (`src/proxy_checker.rs`):** Prioritized valid `host:port:user:pass` parsing before `rsplit_once('@')` so passwords containing `@` or `:` parse accurately, and bypassed `url::Url::parse` when raw `#`/`?`/`/` delimiters appear inside scheme credentials before `@`.
+* **Core Manager Concurrency, SHA-256 Cache & HTTP 416 Resume (`src/core_manager.rs`, `src/backup.rs`):**
+  * Prevented concurrent downloads for the same engine (`409 Conflict`), auto-reset stale `.download` files on HTTP `416 Range Not Satisfiable`, resolved sibling `.sha256` assets before caching, validated host OS/arch on cached release URLs, replaced hardcoded `0.1.0` User-Agent with `CARGO_PKG_VERSION`, and prevented duplicate `is_active = 1` core rows during Full Restore.
+* **Process Exit Watcher Race (`src/process.rs`, `src/lib.rs`):** Guarded `spawn_exit_watcher` with `watched_relay_port` and stopped removing relays when `running_profiles` no longer holds the watched PID, preventing stale exit watchers from terminating a relaunched profile's proxy relay.
+* **Action Synchronizer Teardown Under Backlog (`src/synchronizer.rs`):** Added a `watch` cancellation channel (`cancel_rx`) to slave workers so `stop_sync()` immediately aborts queued jitter delays and completes W3C WebDriver BiDi `session.end` promptly even under heavy event bursts.
+* **REST API & Settings Validation (`src/api.rs`):** Added read-only `POST /api/fingerprint/preview` and clamped negative `default_click_jitter_px` to `0` in `PUT /api/settings`.
+* **Native Desktop GUI (`src/gui/`):**
+  * Refreshed cores & backups after Backup Restore (`src/gui/mod.rs`).
+  * Prevented `Cores` Auto-Update toggle and failed saves from clobbering unsaved Global Settings drafts (`saving_settings` guard + `from_global_panel` flag in `src/gui/{mod,mcp_diag,cores}.rs`).
+  * Wired `default_grid_cols`/`default_grid_rows` into `SyncTilerViewState` (`grid_dims_dirty` tracking in `src/gui/sync_tiler.rs`).
+  * Stopped opening the Edit Profile modal from persisting temporary Sync `debug_enabled` flags into `debug_prefs`, and guarded `spawn_quick_arrange` with `tiling_busy` (`src/gui/profiles.rs`).
+* **Embedded Web UI (`web/app.js`):**
+  * Switched Edit Profile "Ngẫu nhiên Fingerprint" to read-only `POST /api/fingerprint/preview` so clicking Cancel never mutates SQLite.
+  * Surfaced partial parse errors (`res.errors`) during bulk proxy import without wiping the textarea.
+  * Kept live polling active in the Sync & Tiler view and during active Sync sessions, refreshed settings & cores after Backup Restore, and used backend `res.imported` count on Cookie Import.
+
+---
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

@@ -353,7 +353,7 @@ All `/api/*` and `/mcp` endpoints require `Authorization: Bearer <token>` and a 
 
 | Domain | Endpoints |
 | :--- | :--- |
-| **Profiles** | `GET/POST /api/profiles` · `GET/PUT/DELETE /api/profiles/{id}` · `POST /api/profiles/bulk` · `POST /api/profiles/{id}/{clone,randomize-fp,launch,stop}` · `GET/POST /api/profiles/{id}/cookies` |
+| **Profiles** | `GET/POST /api/profiles` · `GET/PUT/DELETE /api/profiles/{id}` · `POST /api/profiles/bulk` · `POST /api/profiles/{id}/{clone,randomize-fp,launch,stop}` · `POST /api/fingerprint/preview` · `GET/POST /api/profiles/{id}/cookies` |
 | **Proxies** | `GET/POST /api/proxies` · `DELETE /api/proxies/{id}` · `POST /api/proxies/check` |
 | **Cores** | `GET /api/cores` · `POST /api/cores/{check,install,activate}` · `GET /api/cores/tasks/{task_id}` · `DELETE /api/cores/{engine}/{version}` |
 | **Window & Sync** | `GET /api/windows/monitors` · `POST /api/windows/arrange` · `GET /api/sync/status` · `POST /api/sync/{start,stop,navigate,reload,back,forward}` |
@@ -413,13 +413,13 @@ cargo test
 ```
 
 * **Zero compiler / Clippy warnings** across all targets (`lib`, `bin`, `tests`).
-* **91 offline unit & integration tests** on Windows (`90` on Linux) covering:
+* **99 offline unit & integration tests** on Windows (`99` on Linux) covering:
   * SQLite migrations (`PRAGMA user_version`), foreign keys, and `VACUUM INTO` hot snapshots.
-  * Local Proxy Relay HTTP CONNECT / SOCKS5 RFC 1929 auth and live upstream hot-swap over mock loopback TCP servers.
-  * Strict `CAMOU_PREFS_*` `i32` bounds, UTF-8 boundary chunking (`<= 2048` bytes), Smart UA Sync, and CLI flag-injection guards.
-  * Argon2id + AES-256-GCM `.cfbak` roundtrip, AAD tamper detection, Zip Slip rejection, cache pruning, and host-core preservation on full restore.
-  * Stealth CDP (`Runtime.enable` block) & W3C WebDriver BiDi (`session.end` restart) sync transports.
-  * Win32 Job Objects, Windows exit watcher, Win32 window candidate ranking & monitor enumeration, Windows verbatim path normalization, and embedded Noto Sans TTF `cmap` glyph coverage across all `src/gui/*.rs`.
+  * Local Proxy Relay HTTP CONNECT, HTTPS upstream TLS (`rustls` + `webpki-roots`), SOCKS5 RFC 1929 auth, live upstream hot-swap, and special-character proxy password parsing over mock loopback TCP servers.
+  * Strict `CAMOU_PREFS_*` `i32` bounds, UTF-8 boundary chunking (`<= 2048` bytes), Smart UA Sync, and CLI flag-injection guards (both launch-time and persisted Chromium `extra_args`).
+  * Argon2id + AES-256-GCM `.cfbak` roundtrip, AAD tamper detection, Zip Slip & chained-symlink tar traversal rejection, strict Full Restore profile path containment, cache pruning, and host-core preservation.
+  * Core installer concurrency lock (`409 Conflict`), HTTP `416` stale `.download` recovery, Stealth CDP (`Runtime.enable` block) & W3C WebDriver BiDi (`session.end` restart + immediate backlog cancellation) sync transports.
+  * Win32 Job Objects, race-safe exit watcher, Win32 window candidate ranking & monitor enumeration, expanded IPv6 loopback Host/Origin + JSON-RPC `-32700`/`-32600` validation, Windows verbatim path normalization, and embedded Noto Sans TTF `cmap` glyph coverage across all `src/gui/*.rs`.
 * **Tagged Release Automation:** Pushing a `v*` tag builds and publishes `camoufox-manager-linux-x86_64` and `camoufox-manager-windows-x86_64.exe` with verified PE version metadata and SHA-256 checksums.
 
 ---

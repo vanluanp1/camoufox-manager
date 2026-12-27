@@ -1469,6 +1469,7 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
     let mut slave_senders: Vec<(String, mpsc::Sender<SyncAction>)> = Vec::new();
     let mut slave_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut connect_errors: Vec<String> = Vec::new();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
     for (participant, conn_res) in connect_results {
         match conn_res {
@@ -1482,6 +1483,7 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
                     req.jitter_max_ms,
                     req.click_jitter_px,
                     state.clone(),
+                    cancel_rx.clone(),
                 );
                 slave_senders.push((pid, tx));
                 slave_handles.push(handle);
@@ -1617,7 +1619,9 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
             }
         }
 
-        // Drop slave senders and await worker teardown so BiDi `session.end` & WS close finish cleanly.
+        // Signal immediate cancellation so buffered jitter delays are discarded and BiDi `session.end`
+        // + WS close complete promptly before awaiting worker teardown.
+        let _ = cancel_tx.send(true);
         drop(slave_senders);
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
@@ -1793,16 +1797,42 @@ fn spawn_slave_worker(
     jitter_max_ms: u64,
     click_jitter_px: i32,
     state: Arc<AppState>,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) -> (mpsc::Sender<SyncAction>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<SyncAction>(SLAVE_QUEUE_CAPACITY);
     let handle = tokio::spawn(async move {
-        while let Some(action) = rx.recv().await {
+        loop {
+            if *cancel_rx.borrow() {
+                break;
+            }
+            let action = tokio::select! {
+                biased;
+                changed = cancel_rx.changed() => {
+                    if changed.is_err() || *cancel_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                maybe_action = rx.recv() => {
+                    match maybe_action {
+                        Some(act) => act,
+                        None => break,
+                    }
+                }
+            };
             if matches!(action, SyncAction::Stop) {
                 break;
             }
             let delay_ms = compute_jitter_delay(jitter_min_ms, jitter_max_ms);
             if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let cancelled = tokio::select! {
+                    biased;
+                    changed = cancel_rx.changed() => changed.is_err() || *cancel_rx.borrow(),
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
+                };
+                if cancelled || *cancel_rx.borrow() {
+                    break;
+                }
             }
             let jittered = match &action {
                 SyncAction::Event(ev) => {
@@ -2417,5 +2447,104 @@ mod tests {
         .await;
         assert!(fail_res.is_err());
         assert!(!get_sync_status(&state).await.active);
+    }
+
+    #[tokio::test]
+    async fn stop_sync_cancels_queued_jittered_events_immediately_and_ends_bidi_session() {
+        let (_tmp, state) = init_test_state();
+        let (master_port, _) = spawn_strict_single_session_bidi_server().await;
+        let (slave_port, slave_methods) = spawn_strict_single_session_bidi_server().await;
+
+        {
+            let mut running = state.running_profiles.write().await;
+            running.insert(
+                "m-q".to_string(),
+                RunningProfileEntry {
+                    profile_id: "m-q".to_string(),
+                    profile_name: "Master Queue".to_string(),
+                    engine: EngineType::Camoucat,
+                    core_version: "159.0".to_string(),
+                    window_class: "camou-prof-m-q".to_string(),
+                    debug_port: Some(master_port),
+                    ws_endpoint: None,
+                    relay_port: None,
+                    started_at: now_rfc3339(),
+                    handle: Arc::new(DummyAliveProcess(3001)),
+                },
+            );
+            running.insert(
+                "s-q".to_string(),
+                RunningProfileEntry {
+                    profile_id: "s-q".to_string(),
+                    profile_name: "Slave Queue".to_string(),
+                    engine: EngineType::Camoucat,
+                    core_version: "159.0".to_string(),
+                    window_class: "camou-prof-s-q".to_string(),
+                    debug_port: Some(slave_port),
+                    ws_endpoint: None,
+                    relay_port: None,
+                    started_at: now_rfc3339(),
+                    handle: Arc::new(DummyAliveProcess(3002)),
+                },
+            );
+        }
+
+        // 25 queued events × 200ms = 5s of backlog that would exceed the 3s teardown timeout without cancel_rx.
+        let started = start_sync(
+            state.clone(),
+            SyncStartReq {
+                master_id: "m-q".to_string(),
+                slave_ids: vec!["s-q".to_string()],
+                jitter_min_ms: 200,
+                jitter_max_ms: 200,
+                click_jitter_px: 0,
+            },
+        )
+        .await
+        .expect("start sync");
+        assert!(started.active);
+
+        for i in 0..25 {
+            broadcast_event(
+                &state,
+                SyncEvent::MouseMove {
+                    x: f64::from(i),
+                    y: f64::from(i),
+                },
+            )
+            .await
+            .expect("broadcast");
+        }
+
+        let stop_started = std::time::Instant::now();
+        let stopped = stop_sync(&state).await.expect("stop sync");
+        assert!(!stopped.active);
+        assert!(
+            stop_started.elapsed() < Duration::from_millis(1500),
+            "stop_sync took too long ({:?}); queued events were not cancelled immediately",
+            stop_started.elapsed()
+        );
+
+        let recorded = slave_methods.lock().await.clone();
+        assert!(
+            recorded.iter().any(|m| m == "session.end"),
+            "expected BiDi session.end after cancelling backlog, got: {recorded:?}"
+        );
+
+        // Immediate restart MUST succeed because session.end cleanly released the BiDi session.
+        let restarted = start_sync(
+            state.clone(),
+            SyncStartReq {
+                master_id: "m-q".to_string(),
+                slave_ids: vec!["s-q".to_string()],
+                jitter_min_ms: 0,
+                jitter_max_ms: 0,
+                click_jitter_px: 0,
+            },
+        )
+        .await
+        .expect("restart sync after cancelled backlog");
+        assert!(restarted.active);
+        let _ = stop_sync(&state).await;
     }
 }

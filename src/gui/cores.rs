@@ -47,18 +47,20 @@ impl CamoufoxApp {
         theme::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let mut auto_update = self.settings.auto_update_cores;
-                if ui
-                    .checkbox(
-                        &mut auto_update,
-                        "Tự động cập nhật Core (Auto-Update) — giữ nguyên phần cứng nhờ Smart UA Sync",
-                    )
-                    .changed()
-                {
+                let saving = self.saving_settings;
+                let toggle_changed = ui
+                    .add_enabled_ui(!saving, |ui| {
+                        ui.checkbox(
+                            &mut auto_update,
+                            "Tự động cập nhật Core (Auto-Update) — giữ nguyên phần cứng nhờ Smart UA Sync",
+                        )
+                        .changed()
+                    })
+                    .inner;
+                if toggle_changed {
                     let mut updated = self.settings.clone();
                     updated.auto_update_cores = auto_update;
-                    self.settings.auto_update_cores = auto_update;
-                    self.mcp_ui.settings_draft.auto_update_cores = auto_update;
-                    self.spawn_save_settings(ctx, updated);
+                    self.spawn_save_settings(ctx, updated, false);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

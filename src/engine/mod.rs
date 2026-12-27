@@ -73,34 +73,65 @@ pub fn validate_start_url(raw: &str) -> AppResult<String> {
     Ok(trimmed.to_string())
 }
 
-/// Defense-in-depth validation on caller-provided `extra_args` so ADR-0002 opt-in debugging and
-/// profile isolation cannot be bypassed.
+/// Defense-in-depth validation on caller-provided or persisted `extra_args` so ADR-0001
+/// proxy isolation and ADR-0002 opt-in debugging cannot be bypassed.
 pub fn validate_extra_args(extra_args: &[String], debug_enabled: bool) -> AppResult<()> {
+    const ALWAYS_BLOCKED: &[&str] = &[
+        "-profile",
+        "--profile",
+        "--user-data-dir",
+        "--proxy-server",
+        "--proxy-pac-url",
+        "--no-proxy-server",
+        "--proxy-auto-detect",
+        "--host-resolver-rules",
+        "--force-webrtc-ip-handling-policy",
+    ];
+    const DEBUG_BLOCKED: &[&str] = &[
+        "--remote-debugging-port",
+        "-remote-debugging-port",
+        "--remote-debugging-pipe",
+        "-remote-debugging-pipe",
+        "--remote-debugging-address",
+        "--remote-allow-origins",
+        "-marionette",
+        "--marionette",
+        "-start-debugger-server",
+        "--start-debugger-server",
+        "-jsdebugger",
+        "--devtools",
+        "-devtools",
+        "--inspect",
+        "--inspect-brk",
+    ];
+
     for raw in extra_args {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower == "-profile"
-            || lower.starts_with("-profile=")
-            || lower == "--profile"
-            || lower.starts_with("--profile=")
-            || lower == "--user-data-dir"
-            || lower.starts_with("--user-data-dir=")
-        {
+        if trimmed.chars().any(char::is_control) {
+            return Err(AppError::BadRequest(
+                "extra_args must not contain control characters".to_string(),
+            ));
+        }
+        let flag_key = trimmed
+            .split('=')
+            .next()
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        if ALWAYS_BLOCKED.contains(&flag_key.as_str()) {
             return Err(AppError::BadRequest(format!(
-                "extra_args may not override profile directory via `{trimmed}`"
+                "extra_args flag `{flag_key}` is reserved by profile/proxy isolation"
             )));
         }
         if !debug_enabled
-            && (lower.starts_with("--remote-debugging-port")
-                || lower.starts_with("-remote-debugging-port")
-                || lower.starts_with("--remote-debugging-pipe")
-                || lower.starts_with("--remote-debugging-address"))
+            && (DEBUG_BLOCKED.contains(&flag_key.as_str())
+                || flag_key.starts_with("--remote-debugging")
+                || flag_key.starts_with("-remote-debugging"))
         {
             return Err(AppError::BadRequest(format!(
-                "extra_args may not enable remote debugging (`{trimmed}`) when enable_debug is false"
+                "extra_args flag `{flag_key}` requires enable_debug: true (ADR-0002)"
             )));
         }
     }

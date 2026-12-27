@@ -728,6 +728,7 @@ pub fn spawn_exit_watcher(
     state: Arc<AppState>,
     profile_id: String,
     process: Arc<ManagedProcess>,
+    watched_relay_port: Option<u16>,
 ) -> tokio::task::JoinHandle<()> {
     let watched_pid = process.pid();
     tokio::spawn(async move {
@@ -748,15 +749,21 @@ pub fn spawn_exit_watcher(
                         running.remove(&profile_id);
                         true
                     }
-                    None => true,
-                    Some(_) => false,
+                    None | Some(_) => false,
                 }
             };
 
             if removed_matching {
                 let relay = {
                     let mut relays = state.proxy_relays.write().await;
-                    relays.remove(&profile_id)
+                    let matches_port = relays
+                        .get(&profile_id)
+                        .is_some_and(|r| Some(r.listen_port()) == watched_relay_port);
+                    if matches_port {
+                        relays.remove(&profile_id)
+                    } else {
+                        None
+                    }
                 };
                 if let Some(relay_handle) = relay {
                     relay_handle.shutdown();
@@ -964,7 +971,8 @@ mod tests {
             relays.insert("prof-1".to_string(), mock_relay);
         }
 
-        let watcher = spawn_exit_watcher(Arc::clone(&state), "prof-1".to_string(), proc);
+        let watcher =
+            spawn_exit_watcher(Arc::clone(&state), "prof-1".to_string(), proc, Some(45123));
         tokio::time::timeout(Duration::from_secs(5), watcher)
             .await
             .expect("watcher completes")
@@ -1044,7 +1052,12 @@ mod tests {
             relays.insert("prof-win-1".to_string(), mock_relay);
         }
 
-        let watcher = spawn_exit_watcher(Arc::clone(&state), "prof-win-1".to_string(), proc);
+        let watcher = spawn_exit_watcher(
+            Arc::clone(&state),
+            "prof-win-1".to_string(),
+            proc,
+            Some(45124),
+        );
         tokio::time::timeout(Duration::from_secs(6), watcher)
             .await
             .expect("watcher completes")
@@ -1053,5 +1066,50 @@ mod tests {
         assert!(state.running_profiles.read().await.is_empty());
         assert!(state.proxy_relays.read().await.is_empty());
         assert!(relay_stopped.load(Ordering::SeqCst));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn stale_exit_watcher_does_not_shutdown_relaunched_profile_relay() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = AppPaths::from_root(tmp.path().to_path_buf());
+        let db = Database::open_in_memory().expect("db");
+        let state = Arc::new(AppState::from_parts(paths, db, "tok".to_string()));
+
+        #[cfg(windows)]
+        let spec = windows_ping_spec("1");
+        #[cfg(unix)]
+        let spec = sleep_spec("0.1");
+
+        let old_proc = spawn_from_spec(&spec, Some("camou-prof-race")).expect("spawn old");
+        let new_relay_stopped = Arc::new(AtomicBool::new(false));
+        let new_relay: Arc<dyn ProxyRelayHandle> = Arc::new(MockRelay {
+            port: 49999,
+            stopped: Arc::clone(&new_relay_stopped),
+        });
+
+        // Simulate stop_profile_process already having removed the old running_profiles entry
+        // while a relaunch inserted a brand-new relay on port 49999 (before inserting running entry).
+        {
+            let mut relays = state.proxy_relays.write().await;
+            relays.insert("prof-race".to_string(), new_relay);
+        }
+
+        let watcher = spawn_exit_watcher(
+            Arc::clone(&state),
+            "prof-race".to_string(),
+            old_proc,
+            Some(45000),
+        );
+        tokio::time::timeout(Duration::from_secs(6), watcher)
+            .await
+            .expect("watcher completes")
+            .expect("watcher join");
+
+        assert!(
+            !new_relay_stopped.load(Ordering::SeqCst),
+            "stale exit watcher MUST NOT shut down a relaunched profile's relay"
+        );
+        assert!(state.proxy_relays.read().await.contains_key("prof-race"));
     }
 }

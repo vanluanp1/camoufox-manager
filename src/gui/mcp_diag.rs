@@ -254,9 +254,17 @@ impl CamoufoxApp {
                     TEXT_PRIMARY,
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::primary_button(ui, "Lưu cài đặt").clicked() {
-                        save_clicked = true;
-                    }
+                    let saving = self.saving_settings;
+                    ui.add_enabled_ui(!saving, |ui| {
+                        let lbl = if saving {
+                            "Đang lưu..."
+                        } else {
+                            "Lưu cài đặt"
+                        };
+                        if theme::primary_button(ui, lbl).clicked() {
+                            save_clicked = true;
+                        }
+                    });
                 });
             });
             ui.label(theme::muted_text(
@@ -421,8 +429,8 @@ impl CamoufoxApp {
             if to_save.default_jitter_max_ms < to_save.default_jitter_min_ms {
                 to_save.default_jitter_max_ms = to_save.default_jitter_min_ms;
             }
-            self.mcp_ui.settings_dirty = false;
-            self.spawn_save_settings(ctx, to_save);
+            to_save.default_click_jitter_px = to_save.default_click_jitter_px.max(0);
+            self.spawn_save_settings(ctx, to_save, true);
         }
     }
 

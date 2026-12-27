@@ -109,8 +109,8 @@ async fn handle_single_request(state: Arc<AppState>, req: Value) -> Option<Value
 
     let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    // Handle notifications (no response required per JSON-RPC 2.0)
-    if method.starts_with("notifications/") || is_notification {
+    // Handle notifications (no response required per JSON-RPC 2.0 when `id` is omitted).
+    if is_notification {
         if method == "notifications/initialized" {
             tracing::debug!("MCP client signaled notifications/initialized");
         }
@@ -118,6 +118,14 @@ async fn handle_single_request(state: Arc<AppState>, req: Value) -> Option<Value
     }
 
     let req_id = id.unwrap_or(Value::Null);
+
+    if method.starts_with("notifications/") {
+        return Some(jsonrpc_error(
+            req_id,
+            -32600,
+            "notifications must not include an id".to_string(),
+        ));
+    }
 
     match method {
         "initialize" => Some(jsonrpc_result(
@@ -612,6 +620,15 @@ mod tests {
         )
         .await;
         assert!(notif.is_none());
+
+        let notif_with_id = handle_jsonrpc_value(
+            Arc::clone(&state),
+            json!({"jsonrpc":"2.0","id":99,"method":"notifications/initialized"}),
+        )
+        .await
+        .expect("notification with id must return error");
+        assert_eq!(notif_with_id["id"], 99);
+        assert_eq!(notif_with_id["error"]["code"], -32600);
 
         let list = handle_jsonrpc_value(
             state,

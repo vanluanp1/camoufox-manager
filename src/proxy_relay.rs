@@ -1,11 +1,13 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -661,27 +663,14 @@ async fn handle_local_http(
 
     match upstream {
         Some(ref proxy) if matches!(proxy.protocol, ProxyProtocol::Http | ProxyProtocol::Https) => {
-            // Forward plain HTTP request to upstream HTTP proxy with injected Proxy-Authorization.
-            let proxy_addr = format_host_port(&proxy.host, proxy.port);
-            let mut upstream_stream = match tokio::time::timeout(
-                UPSTREAM_CONNECT_TIMEOUT,
-                TcpStream::connect(&proxy_addr),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(err)) => {
+            // Forward plain HTTP request to upstream HTTP/HTTPS proxy with injected Proxy-Authorization.
+            let mut upstream_stream = match connect_upstream_http_stream(proxy).await {
+                Ok(s) => s,
+                Err(err) => {
                     let _ = write_http_error(&mut client, "502 Bad Gateway").await;
-                    return Err(AppError::Io(err));
-                }
-                Err(_) => {
-                    let _ = write_http_error(&mut client, "504 Gateway Timeout").await;
-                    return Err(AppError::Internal(
-                        "upstream HTTP proxy connect timeout".into(),
-                    ));
+                    return Err(err);
                 }
             };
-            let _ = upstream_stream.set_nodelay(true);
 
             let outbound = build_forwarded_http_request(
                 method,
@@ -861,13 +850,114 @@ async fn write_http_error(stream: &mut TcpStream, status: &str) -> AppResult<()>
 }
 
 // ============================================================================
-// Upstream Connection Handlers (HTTP CONNECT, SOCKS5 RFC 1928+1929, Direct)
+// Upstream Connection Handlers (HTTP/HTTPS CONNECT, SOCKS5 RFC 1928+1929, Direct)
 // ============================================================================
+
+enum UpstreamStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+fn shared_upstream_tls_config() -> AppResult<Arc<rustls::ClientConfig>> {
+    static TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(cfg) = TLS_CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let root_store =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| AppError::Internal(format!("failed to initialize rustls config: {err}")))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let cfg_arc = Arc::new(cfg);
+    let _ = TLS_CONFIG.set(Arc::clone(&cfg_arc));
+    Ok(cfg_arc)
+}
+
+async fn connect_upstream_http_stream(proxy: &Proxy) -> AppResult<UpstreamStream> {
+    let proxy_addr = format_host_port(&proxy.host, proxy.port);
+    let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&proxy_addr))
+        .await
+        .map_err(|_| AppError::Internal("upstream HTTP proxy connect timed out".into()))??;
+    let _ = tcp.set_nodelay(true);
+
+    if proxy.protocol != ProxyProtocol::Https {
+        return Ok(UpstreamStream::Plain(tcp));
+    }
+
+    let bare_host = proxy
+        .host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&proxy.host);
+    let server_name =
+        rustls::pki_types::ServerName::try_from(bare_host.to_string()).map_err(|err| {
+            AppError::BadRequest(format!(
+                "invalid TLS server name for HTTPS proxy '{bare_host}': {err}"
+            ))
+        })?;
+    let connector = tokio_rustls::TlsConnector::from(shared_upstream_tls_config()?);
+    let tls_stream = tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| AppError::Internal("upstream HTTPS proxy TLS handshake timed out".into()))?
+    .map_err(|err| {
+        AppError::Internal(format!("upstream HTTPS proxy TLS handshake failed: {err}"))
+    })?;
+
+    Ok(UpstreamStream::Tls(Box::new(tls_stream)))
+}
 
 async fn connect_tunnel_via_upstream(
     target: &TargetAddr,
     upstream: Option<&Proxy>,
-) -> AppResult<(TcpStream, Vec<u8>)> {
+) -> AppResult<(UpstreamStream, Vec<u8>)> {
     match upstream {
         None => {
             let addr = target.to_authority();
@@ -875,17 +965,15 @@ async fn connect_tunnel_via_upstream(
                 .await
                 .map_err(|_| AppError::Internal("direct TCP connect timed out".into()))??;
             let _ = stream.set_nodelay(true);
-            Ok((stream, Vec::new()))
+            Ok((UpstreamStream::Plain(stream), Vec::new()))
         }
         Some(proxy) => match proxy.protocol {
-            // Note: Both `http://` and `https://` proxy definitions use HTTP CONNECT framing
-            // over TCP to establish end-to-end TLS tunnels (standard proxy provider behavior).
             ProxyProtocol::Http | ProxyProtocol::Https => {
                 http_connect_upstream(proxy, target).await
             }
             ProxyProtocol::Socks5 => {
                 let stream = socks5_connect(proxy, target).await?;
-                Ok((stream, Vec::new()))
+                Ok((UpstreamStream::Plain(stream), Vec::new()))
             }
         },
     }
@@ -894,13 +982,8 @@ async fn connect_tunnel_via_upstream(
 async fn http_connect_upstream(
     proxy: &Proxy,
     target: &TargetAddr,
-) -> AppResult<(TcpStream, Vec<u8>)> {
-    let proxy_addr = format_host_port(&proxy.host, proxy.port);
-    let mut stream =
-        tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&proxy_addr))
-            .await
-            .map_err(|_| AppError::Internal("upstream HTTP proxy connect timed out".into()))??;
-    let _ = stream.set_nodelay(true);
+) -> AppResult<(UpstreamStream, Vec<u8>)> {
+    let mut stream = connect_upstream_http_stream(proxy).await?;
 
     let authority = target.to_authority();
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
@@ -1047,7 +1130,7 @@ async fn perform_socks5_handshake(
     Ok(())
 }
 
-async fn read_http_head(stream: &mut TcpStream) -> AppResult<(Vec<u8>, Vec<u8>)> {
+async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> AppResult<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
 
@@ -1081,9 +1164,9 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|idx| idx + 4)
 }
 
-async fn relay_bidirectional(
+async fn relay_bidirectional<S: AsyncRead + AsyncWrite + Unpin>(
     client: &mut TcpStream,
-    upstream: &mut TcpStream,
+    upstream: &mut S,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> AppResult<()> {
     if *shutdown_rx.borrow() {
@@ -1427,6 +1510,61 @@ mod tests {
         );
 
         origin_task.await.expect("origin ok");
+        relay.stop();
+    }
+
+    #[tokio::test]
+    async fn https_upstream_initiates_tls_handshake_instead_of_plaintext_credentials() {
+        let mock_tls_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock tls upstream");
+        let mock_port = mock_tls_listener.local_addr().expect("addr").port();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = mock_tls_listener.accept().await.expect("accept");
+            let mut first = [0u8; 64];
+            let n = sock.read(&mut first).await.expect("read client hello");
+            // TLS Handshake record starts with 0x16 (ContentType::Handshake) and version 0x03.
+            assert!(n >= 5, "expected TLS ClientHello bytes, got {n} bytes");
+            assert_eq!(
+                first[0],
+                0x16,
+                "expected TLS Handshake record (0x16), got plaintext: {:?}",
+                String::from_utf8_lossy(&first[..n])
+            );
+            assert_eq!(first[1], 0x03);
+            let wire_text = String::from_utf8_lossy(&first[..n]);
+            assert!(!wire_text.contains("CONNECT"));
+            assert!(!wire_text.contains("Proxy-Authorization"));
+            assert!(!wire_text.contains("super_secret_pw"));
+        });
+
+        let https_proxy = make_proxy(
+            ProxyProtocol::Https,
+            "127.0.0.1",
+            mock_port,
+            Some("alice"),
+            Some("super_secret_pw"),
+        );
+        let relay = LocalProxyRelay::start("prof-https-tls", Some(https_proxy))
+            .await
+            .expect("start https relay");
+
+        let mut client = TcpStream::connect(relay.listen_addr())
+            .await
+            .expect("connect relay");
+        client
+            .write_all(b"CONNECT target.invalid:443 HTTP/1.1\r\nHost: target.invalid:443\r\n\r\n")
+            .await
+            .expect("write connect");
+
+        // Upstream closes after validating ClientHello -> relay returns 502 Bad Gateway.
+        let (resp_head, _) = read_http_head(&mut client).await.expect("read 502");
+        assert!(String::from_utf8_lossy(&resp_head).starts_with("HTTP/1.1 502"));
+
+        server_task
+            .await
+            .expect("mock tls server validated ClientHello");
         relay.stop();
     }
 }

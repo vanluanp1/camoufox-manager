@@ -21,10 +21,11 @@ use crate::error::{AppError, AppResult};
 use crate::mcp;
 use crate::models::{
     ActivateCoreReq, AddProxyReq, AppSettings, ArrangeWindowsReq, ArrangeWindowsResult, BackupInfo,
-    BulkProfileReq, CheckProxyReq, CookieItem, CoreStatusResponse, CoreTaskStatus, CreateBackupReq,
-    CreateProfileReq, DiagnosticsResponse, EngineType, ImportCookiesReq, InstallCoreReq,
-    LaunchProfileReq, LaunchResult, MonitorsResponse, OsTarget, ProfileView, ProxyPublic,
-    RestoreBackupReq, SyncNavigateReq, SyncStartReq, SyncStatus, UpdateProfileReq,
+    BulkProfileReq, CheckProxyReq, CookieItem, CorePolicy, CoreStatusResponse, CoreTaskStatus,
+    CreateBackupReq, CreateProfileReq, DiagnosticsResponse, EngineType, FingerprintConfig,
+    ImportCookiesReq, InstallCoreReq, LaunchProfileReq, LaunchResult, MonitorsResponse, OsTarget,
+    ProfileView, ProxyPublic, RestoreBackupReq, SyncNavigateReq, SyncStartReq, SyncStatus,
+    UpdateProfileReq,
 };
 use crate::service;
 use crate::synchronizer;
@@ -50,6 +51,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/profiles/{id}/clone", post(clone_profile))
         .route("/api/profiles/{id}/randomize-fp", post(randomize_fp))
+        .route("/api/fingerprint/preview", post(preview_fingerprint))
         .route("/api/profiles/{id}/launch", post(launch_profile))
         .route("/api/profiles/{id}/stop", post(stop_profile))
         .route(
@@ -212,8 +214,16 @@ fn strip_host_port(host: &str) -> &str {
 }
 
 fn is_loopback_hostname(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    matches!(lower.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -381,6 +391,33 @@ async fn randomize_fp(
     let os_override = body.and_then(|Json(v)| v.os_target);
     let updated = service::randomize_profile_fingerprint_for_os(&state, &id, os_override).await?;
     Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+struct PreviewFpReq {
+    engine: EngineType,
+    os_target: OsTarget,
+    #[serde(default)]
+    core_policy: Option<CorePolicy>,
+    #[serde(default)]
+    pinned_core_version: Option<String>,
+    #[serde(default)]
+    proxy_id: Option<String>,
+}
+
+async fn preview_fingerprint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PreviewFpReq>,
+) -> AppResult<Json<FingerprintConfig>> {
+    let fp = service::preview_fingerprint(
+        &state,
+        req.engine,
+        req.os_target,
+        req.core_policy.unwrap_or(CorePolicy::Auto),
+        req.pinned_core_version.as_deref(),
+        req.proxy_id.as_deref(),
+    )?;
+    Ok(Json(fp))
 }
 
 async fn launch_profile(
@@ -661,6 +698,7 @@ async fn put_settings(
     if settings.default_jitter_max_ms < settings.default_jitter_min_ms {
         settings.default_jitter_max_ms = settings.default_jitter_min_ms;
     }
+    settings.default_click_jitter_px = settings.default_click_jitter_px.max(0);
     state.db.save_app_settings(&settings)?;
     Ok(Json(settings))
 }
@@ -723,10 +761,24 @@ async fn get_diagnostics(
     Ok(Json(diag))
 }
 
-async fn mcp_http_handler(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<Value>,
-) -> Response {
+async fn mcp_http_handler(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(val) => val,
+        Err(err) => {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("parse error: {err}"),
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
     match mcp::handle_jsonrpc_value(state, payload).await {
         Some(response_json) => (StatusCode::OK, Json(response_json)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
@@ -1102,5 +1154,118 @@ mod tests {
             .await
             .expect("resp");
         assert_eq!(rand_empty_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn loopback_ipv6_mcp_parse_error_fingerprint_preview_and_settings_clamp() {
+        let (_tmp, state) = test_state();
+        let app = build_router(Arc::clone(&state));
+        let auth = "Bearer test-secret-token-64chars";
+
+        // 1. Expanded IPv6 loopback Host/Origin and 127.0.0.2 are accepted; non-loopback rejected.
+        assert!(is_loopback_hostname(
+            "[0000:0000:0000:0000:0000:0000:0000:0001]"
+        ));
+        assert!(is_loopback_hostname("0:0:0:0:0:0:0:1"));
+        assert!(is_loopback_hostname("127.0.0.2"));
+        assert!(!is_loopback_hostname("192.168.1.1"));
+
+        let ipv6_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/profiles")
+                    .header(
+                        header::HOST,
+                        "[0000:0000:0000:0000:0000:0000:0000:0001]:8765",
+                    )
+                    .header(
+                        header::ORIGIN,
+                        "http://[0000:0000:0000:0000:0000:0000:0000:0001]:8765",
+                    )
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(ipv6_resp.status(), StatusCode::OK);
+
+        // 2. Malformed JSON on /mcp returns HTTP 200 with JSON-RPC -32700 parse error.
+        let mcp_bad_json = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{not-valid-json"))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(mcp_bad_json.status(), StatusCode::OK);
+        let err_val: Value = serde_json::from_slice(
+            &to_bytes(mcp_bad_json.into_body(), 64 * 1024)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(err_val["jsonrpc"], "2.0");
+        assert_eq!(err_val["error"]["code"], -32700);
+
+        // 3. Read-only /api/fingerprint/preview generates fingerprint without creating/mutating DB.
+        let preview_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/fingerprint/preview")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"engine":"chromium","os_target":"macos"}"#))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(preview_resp.status(), StatusCode::OK);
+        let preview_fp: FingerprintConfig = serde_json::from_slice(
+            &to_bytes(preview_resp.into_body(), 64 * 1024)
+                .await
+                .expect("bytes"),
+        )
+        .expect("fp");
+        assert_eq!(preview_fp.os, OsTarget::Macos);
+        assert!(state.db.list_profiles(None).expect("list").is_empty());
+
+        // 4. PUT /api/settings clamps negative default_click_jitter_px to 0.
+        let settings = AppSettings {
+            default_click_jitter_px: -5,
+            ..Default::default()
+        };
+        let put_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&settings).expect("ser")))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let saved: AppSettings = serde_json::from_slice(
+            &to_bytes(put_resp.into_body(), 64 * 1024)
+                .await
+                .expect("bytes"),
+        )
+        .expect("settings");
+        assert_eq!(saved.default_click_jitter_px, 0);
     }
 }

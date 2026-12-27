@@ -45,6 +45,7 @@
     activeView: 'profiles',
     profiles: [],
     profilesSig: '',
+    pendingProfileFingerprint: null,
     proxies: [],
     cores: { camoucat: null, chromium: null },
     monitorsData: null,
@@ -490,11 +491,19 @@
       clearInterval(state.pollTimer);
       state.pollTimer = null;
     }
-    if (state.activeView === 'profiles') {
+    const shouldPoll =
+      state.activeView === 'profiles' ||
+      state.activeView === 'sync' ||
+      Boolean(state.syncStatus && state.syncStatus.active);
+    if (shouldPoll) {
       if (pill) pill.classList.remove('hidden');
       state.pollTimer = setInterval(() => {
-        if (state.activeView === 'profiles' && !document.hidden && !state.pollingProfiles) {
+        if (document.hidden) return;
+        if (!state.pollingProfiles) {
           pollProfilesSilently();
+        }
+        if (state.activeView === 'sync' || Boolean(state.syncStatus && state.syncStatus.active)) {
+          loadSyncStatus(true);
         }
       }, 3000);
     } else if (pill) {
@@ -917,6 +926,7 @@
     $('prof-notes').value = isEdit ? profile.notes : '';
     $('prof-enable-debug').checked = isEdit ? Boolean(profile.enable_debug_default) : false;
 
+    state.pendingProfileFingerprint = null;
     const engineVal = isEdit ? profile.engine : 'camoucat';
     document.querySelectorAll('input[name="prof-engine"]').forEach((r) => {
       r.checked = r.value === engineVal;
@@ -1003,6 +1013,10 @@
           notes,
         };
 
+    if (state.pendingProfileFingerprint) {
+      payload.fingerprint = state.pendingProfileFingerprint;
+    }
+
     const saveBtn = $('btn-save-profile');
     const launchBtn = $('btn-save-and-launch-profile');
     saveBtn.disabled = true;
@@ -1012,6 +1026,7 @@
       const saved = id
         ? await apiFetch(`/api/profiles/${encodeURIComponent(id)}`, { method: 'PUT', body: payload })
         : await apiFetch('/api/profiles', { method: 'POST', body: payload });
+      state.pendingProfileFingerprint = null;
 
       const savedId = (saved && (saved.id || saved.profile?.id)) || id;
       saveDebugPref(savedId, enableDebug);
@@ -1033,42 +1048,24 @@
   }
 
   async function randomizeProfileFingerprint() {
-    const id = $('prof-id').value.trim();
     const engineRadio = document.querySelector('input[name="prof-engine"]:checked');
     const engine = engineRadio ? engineRadio.value : 'camoucat';
     const os_target = $('prof-os').value;
-
-    if (!id) {
-      // Unsaved profile preview
-      $('prof-fp-json').value = JSON.stringify({
-        note: 'Seed xem trước — Rust backend sẽ sinh Fingerprint hoàn chỉnh khi bạn bấm Lưu Profile.',
-        engine,
-        os_target,
-        seed_preview: Math.floor(Math.random() * 2147483647),
-      }, null, 2);
-      showToast('Đã tạo seed xem trước mới (sẽ sinh đầy đủ khi lưu)', 'info');
-      return;
-    }
+    const core_policy = $('prof-core-policy').value || 'auto';
+    const pinned_core_version = core_policy === 'pin' ? ($('prof-core-version').value.trim() || null) : null;
+    const proxy_id = $('prof-proxy').value || null;
 
     const btn = $('btn-randomize-fp');
     btn.disabled = true;
     try {
-      const res = await apiFetch(`/api/profiles/${encodeURIComponent(id)}/randomize-fp`, {
+      // Read-only preview: never mutates SQLite until the user explicitly clicks Save.
+      const fp = await apiFetch('/api/fingerprint/preview', {
         method: 'POST',
-        body: { os_target },
+        body: { engine, os_target, core_policy, pinned_core_version, proxy_id },
       });
-      const normalized = normalizeProfile(res);
-      if (normalized.fingerprint) {
-        $('prof-fp-json').value = JSON.stringify(normalized.fingerprint, null, 2);
-      } else if (res && res.fingerprint) {
-        $('prof-fp-json').value = JSON.stringify(res.fingerprint, null, 2);
-      } else if (res && typeof res.fingerprint_json === 'string') {
-        $('prof-fp-json').value = res.fingerprint_json;
-      } else {
-        $('prof-fp-json').value = JSON.stringify(res, null, 2);
-      }
-      showToast('Đã sinh Fingerprint mới bằng Rust generator', 'success');
-      await loadProfiles(true);
+      state.pendingProfileFingerprint = fp;
+      $('prof-fp-json').value = JSON.stringify(fp, null, 2);
+      showToast('Đã tạo Fingerprint xem trước mới (chưa lưu — bấm Lưu Profile để áp dụng)', 'info');
     } catch (err) {
       showToast(`Không thể random fingerprint: ${err.message}`, 'error');
     } finally {
@@ -1132,12 +1129,13 @@
     const btn = $('btn-cookies-import');
     btn.disabled = true;
     try {
-      await apiFetch(`/api/profiles/${encodeURIComponent(profileId)}/cookies`, {
+      const res = await apiFetch(`/api/profiles/${encodeURIComponent(profileId)}/cookies`, {
         method: 'POST',
         body: { cookies },
       });
-      $('cookies-count-badge').textContent = `${cookies.length} cookies`;
-      showToast(`Đã nhập ${cookies.length} cookies vào profile`, 'success');
+      const count = res?.imported ?? cookies.length;
+      $('cookies-count-badge').textContent = `${count} cookies`;
+      showToast(`Đã nhập ${count} cookies vào profile`, 'success');
       closeModal('modal-cookies');
     } catch (err) {
       errBox.textContent = `Lỗi nhập cookies: ${err.message}`;
@@ -1258,9 +1256,16 @@
         body: { raw_lines },
       });
       const addedCount = Array.isArray(res) ? res.length : (res?.added ?? res?.count ?? res?.proxies?.length ?? '');
-      ta.value = '';
-      feedback.textContent = addedCount !== '' ? `Đã thêm ${addedCount} proxy thành công.` : 'Đã thêm proxy thành công.';
-      showToast(feedback.textContent, 'success');
+      const parseErrors = Array.isArray(res?.errors) ? res.errors : [];
+      if (parseErrors.length > 0) {
+        const firstErr = String(parseErrors[0]);
+        feedback.textContent = `Đã thêm ${addedCount || 0} proxy, nhưng có ${parseErrors.length} dòng lỗi (${firstErr}).`;
+        showToast(feedback.textContent, 'warning', 5500);
+      } else {
+        ta.value = '';
+        feedback.textContent = addedCount !== '' ? `Đã thêm ${addedCount} proxy thành công.` : 'Đã thêm proxy thành công.';
+        showToast(feedback.textContent, 'success');
+      }
       await loadProxies();
     } catch (err) {
       feedback.textContent = `Lỗi: ${err.message}`;
@@ -1593,6 +1598,7 @@
       });
       showToast(`Đã bắt đầu đồng bộ tới ${slave_ids.length} Slaves`, 'success');
       await loadSyncStatus(true);
+      manageProfilesPolling();
     } catch (err) {
       showToast(`Không thể bật Synchronizer: ${err.message}`, 'error', 5500);
     } finally {
@@ -1607,6 +1613,7 @@
       await apiFetch('/api/sync/stop', { method: 'POST', body: {} });
       showToast('Đã dừng Action Synchronizer', 'info');
       await loadSyncStatus(true);
+      manageProfilesPolling();
     } catch (err) {
       showToast(`Không thể dừng Synchronizer: ${err.message}`, 'error');
     } finally {
@@ -2080,7 +2087,13 @@
       });
       closeModal('modal-restore');
       showToast(`Đã khôi phục thành công từ ${filename}`, 'success', 4500);
-      await Promise.allSettled([loadProfiles(), loadProxies(true), loadBackups(true)]);
+      await Promise.allSettled([
+        loadProfiles(),
+        loadProxies(true),
+        loadBackups(true),
+        loadSettings(true),
+        loadCores(true),
+      ]);
     } catch (err) {
       errBox.textContent = err.message;
       errBox.classList.remove('hidden');

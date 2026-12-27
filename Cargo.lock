@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "camoufox-manager"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -521,6 +521,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rust-embed",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -528,6 +529,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tower",
  "tower-http",
@@ -537,6 +539,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "webpki-roots 0.26.11",
  "windows-sys 0.59.0",
  "winresource",
  "xz2",

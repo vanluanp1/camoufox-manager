@@ -584,13 +584,28 @@ async fn refresh_remote_release_for_engine(
         .map(ToString::to_string);
 
     let releases: Vec<GitHubRelease> = resp.json().await?;
-    let selected = pick_best_release(
+    let mut selected = pick_best_release(
         engine,
         &releases,
         OsTarget::current_host(),
         std::env::consts::ARCH,
         None,
     );
+
+    // Resolve sibling `.sha256` checksum asset before caching so subsequent installs never skip verification.
+    if let Some(ref mut info) = selected {
+        if info.sha256.is_none() {
+            if let Some(rel) = releases.iter().find(|r| r.tag_name == info.tag_name) {
+                if let Some(sha_asset) = find_checksum_asset(&rel.assets, &info.asset_name) {
+                    if let Ok(text) =
+                        fetch_text_small(client, &sha_asset.browser_download_url).await
+                    {
+                        info.sha256 = parse_sha256_from_checksum_text(&text, &info.asset_name);
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(etag) = new_etag {
         state.db.set_setting_raw(etag_setting_key(engine), &etag)?;
@@ -613,18 +628,28 @@ async fn fetch_release_for_install(
 ) -> AppResult<RemoteReleaseInfo> {
     let wanted = requested_version.map(str::trim).filter(|s| !s.is_empty());
 
-    // Fast path: cached remote release already matches requested version (or latest).
+    // Fast path: cached remote release matches requested version, matches current host OS/arch,
+    // AND already carries a resolved SHA-256 digest (prevents foreign-OS cache poisoning and
+    // ensures sibling `.sha256` assets are never bypassed).
     if let Some(cached) = state
         .db
         .get_setting_raw(remote_setting_key(engine))?
         .and_then(|raw| serde_json::from_str::<RemoteReleaseInfo>(&raw).ok())
     {
-        match wanted {
-            None => return Ok(cached),
-            Some(ver) if versions_match(&cached.version, &cached.tag_name, ver) => {
-                return Ok(cached);
+        let cached_matches_host = cached_asset_matches_host(
+            engine,
+            &cached.asset_name,
+            OsTarget::current_host(),
+            std::env::consts::ARCH,
+        );
+        if cached_matches_host && cached.sha256.is_some() {
+            match wanted {
+                None => return Ok(cached),
+                Some(ver) if versions_match(&cached.version, &cached.tag_name, ver) => {
+                    return Ok(cached);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -678,7 +703,7 @@ fn build_github_client(timeout: Duration) -> AppResult<Client> {
     let mut headers = HeaderMap::new();
     headers.insert(
         USER_AGENT,
-        HeaderValue::from_static("camoufox-manager/0.1.0"),
+        HeaderValue::from_static(concat!("camoufox-manager/", env!("CARGO_PKG_VERSION"))),
     );
     headers.insert(
         ACCEPT,
@@ -815,6 +840,22 @@ fn select_release_asset<'a>(
 
     scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     scored.first().map(|(_, asset)| *asset)
+}
+
+fn cached_asset_matches_host(
+    engine: EngineType,
+    asset_name: &str,
+    host_os: OsTarget,
+    arch: &str,
+) -> bool {
+    let arch_l = arch.to_ascii_lowercase();
+    let is_arm64 = arch_l == "aarch64" || arch_l == "arm64";
+    let lower = asset_name.to_ascii_lowercase();
+    let score = match engine {
+        EngineType::Camoucat => score_camoucat_asset(&lower, host_os, is_arm64),
+        EngineType::Chromium => score_chromium_asset(&lower, host_os, is_arm64),
+    };
+    score > 0
 }
 
 fn asset_tokens(name: &str) -> Vec<&str> {
@@ -1015,6 +1056,16 @@ pub async fn start_install_core(state: Arc<AppState>, req: InstallCoreReq) -> Ap
 
     {
         let mut tasks = state.core_tasks.write().await;
+        let already_running = tasks.values().any(|t| {
+            t.engine == req.engine
+                && !matches!(t.state, CoreTaskState::Completed | CoreTaskState::Failed)
+        });
+        if already_running {
+            return Err(AppError::Conflict(format!(
+                "an installation for {} core is already in progress",
+                req.engine
+            )));
+        }
         tasks.insert(task_id.clone(), initial_status);
     }
 
@@ -1235,29 +1286,40 @@ async fn download_with_resume(
 ) -> AppResult<()> {
     let client = Client::builder()
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .user_agent("camoufox-manager/0.1.0")
+        .user_agent(concat!("camoufox-manager/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
-    let existing_len = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
-    let mut req = client.get(&release.download_url);
-    if existing_len > 0 {
-        req = req.header(RANGE, format!("bytes={existing_len}-"));
-    }
+    let mut existing_len = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
+    let mut resp = {
+        let mut req = client.get(&release.download_url);
+        if existing_len > 0 {
+            req = req.header(RANGE, format!("bytes={existing_len}-"));
+        }
+        req.send().await?
+    };
+    let mut status = resp.status();
 
-    let resp = req.send().await?;
-    let status = resp.status();
-
-    if status == StatusCode::RANGE_NOT_SATISFIABLE
-        && release.size_bytes > 0
-        && existing_len >= release.size_bytes
-    {
-        update_task(state, task_id, |t| {
-            t.downloaded_bytes = existing_len;
-            t.total_bytes = Some(existing_len);
-            t.progress_pct = 100.0;
-        })
-        .await;
-        return Ok(());
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        if release.size_bytes > 0 && existing_len == release.size_bytes {
+            update_task(state, task_id, |t| {
+                t.downloaded_bytes = existing_len;
+                t.total_bytes = Some(existing_len);
+                t.progress_pct = 100.0;
+            })
+            .await;
+            return Ok(());
+        }
+        // Stale or oversized `.download` file: remove and retry once from byte 0 so retries never wedge.
+        tracing::warn!(
+            asset = %release.asset_name,
+            existing_len,
+            expected_size = release.size_bytes,
+            "received HTTP 416 on partial core download; resetting file and retrying from byte 0"
+        );
+        let _ = fs::remove_file(dest_path);
+        existing_len = 0;
+        resp = client.get(&release.download_url).send().await?;
+        status = resp.status();
     }
 
     if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
@@ -1519,6 +1581,7 @@ fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> AppResult<()> {
 }
 
 fn extract_tar_safe<R: Read>(reader: R, dest_dir: &Path) -> AppResult<()> {
+    let canon_dest = fs::canonicalize(dest_dir)?;
     let mut archive = Archive::new(reader);
     let entries = archive.entries()?;
 
@@ -1526,12 +1589,30 @@ fn extract_tar_safe<R: Read>(reader: R, dest_dir: &Path) -> AppResult<()> {
         let mut entry = entry_res?;
         let rel = entry.path()?.into_owned();
         let out_path = safe_join_path(dest_dir, &rel)?;
+        ensure_no_symlink_ancestors(dest_dir, &canon_dest, &out_path)?;
 
         if entry.header().entry_type().is_dir() {
+            if let Ok(meta) = fs::symlink_metadata(&out_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::BadRequest(format!(
+                        "tar directory entry collides with existing symlink: {}",
+                        rel.display()
+                    )));
+                }
+            }
             fs::create_dir_all(&out_path)?;
         } else if entry.header().entry_type().is_file() {
+            if let Ok(meta) = fs::symlink_metadata(&out_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::BadRequest(format!(
+                        "tar file entry collides with existing symlink: {}",
+                        rel.display()
+                    )));
+                }
+            }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
+                ensure_no_symlink_ancestors(dest_dir, &canon_dest, &out_path)?;
             }
             let mut out_file = File::create(&out_path)?;
             io::copy(&mut entry, &mut out_file)?;
@@ -1557,6 +1638,7 @@ fn extract_tar_safe<R: Read>(reader: R, dest_dir: &Path) -> AppResult<()> {
             {
                 if let Some(parent) = out_path.parent() {
                     fs::create_dir_all(parent)?;
+                    ensure_no_symlink_ancestors(dest_dir, &canon_dest, &out_path)?;
                 }
                 if out_path.symlink_metadata().is_ok() {
                     let _ = fs::remove_file(&out_path);
@@ -1574,6 +1656,54 @@ fn extract_tar_safe<R: Read>(reader: R, dest_dir: &Path) -> AppResult<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Reject chained-symlink tar traversal attacks by verifying that no existing ancestor directory
+/// between `dest_dir` and `out_path` is a symlink and that the deepest existing ancestor resolves
+/// within `canon_dest`.
+fn ensure_no_symlink_ancestors(
+    dest_dir: &Path,
+    canon_dest: &Path,
+    out_path: &Path,
+) -> AppResult<()> {
+    let rel = out_path.strip_prefix(dest_dir).map_err(|_| {
+        AppError::BadRequest(format!(
+            "archive path escapes extraction directory: {}",
+            out_path.display()
+        ))
+    })?;
+
+    let mut cur = dest_dir.to_path_buf();
+    let mut deepest_existing = dest_dir.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(part) = comp {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(AppError::BadRequest(format!(
+                                "archive entry traverses existing symlink ancestor: {}",
+                                rel.display()
+                            )));
+                        }
+                        deepest_existing = cur.clone();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                    Err(err) => return Err(AppError::Io(err)),
+                }
+            }
+        }
+    }
+
+    let canon_ancestor = fs::canonicalize(&deepest_existing)?;
+    if !canon_ancestor.starts_with(canon_dest) {
+        return Err(AppError::BadRequest(format!(
+            "archive ancestor resolves outside extraction root: {}",
+            rel.display()
+        )));
+    }
     Ok(())
 }
 
@@ -2208,5 +2338,129 @@ mod tests {
             sibling_old_dir(Path::new("cores/camoucat/159.0-beta.48")),
             PathBuf::from("cores/camoucat/159.0-beta.48.old")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_safe_blocks_chained_symlink_traversal() {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+
+            let mut link1 = tar::Header::new_gnu();
+            link1.set_entry_type(tar::EntryType::Symlink);
+            link1.set_size(0);
+            builder
+                .append_link(&mut link1, "a/up", "..")
+                .expect("append link1");
+
+            let mut link2 = tar::Header::new_gnu();
+            link2.set_entry_type(tar::EntryType::Symlink);
+            link2.set_size(0);
+            builder
+                .append_link(&mut link2, "a/up/esc", "..")
+                .expect("append link2");
+
+            let payload = b"escaped";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o644);
+            file_hdr.set_cksum();
+            builder
+                .append_data(&mut file_hdr, "esc/outside.txt", &payload[..])
+                .expect("append file");
+            builder.finish().expect("finish");
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let dest = tmp.path().join("extract");
+        fs::create_dir_all(&dest).expect("mkdir");
+        assert!(extract_tar_safe(&tar_bytes[..], &dest).is_err());
+        assert!(!tmp.path().join("outside.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn start_install_core_rejects_concurrent_same_engine_and_recovers_from_http_416() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (_tmp, state) = setup_state_with_mock_cache();
+        let state = Arc::new(state);
+
+        // Seed an active Downloading task for Camoucat -> concurrent start must return 409 Conflict.
+        {
+            let mut tasks = state.core_tasks.write().await;
+            tasks.insert(
+                "in-flight-1".to_string(),
+                CoreTaskStatus {
+                    task_id: "in-flight-1".to_string(),
+                    engine: EngineType::Camoucat,
+                    version: "159.0".to_string(),
+                    state: CoreTaskState::Downloading,
+                    downloaded_bytes: 10,
+                    total_bytes: Some(100),
+                    progress_pct: 10.0,
+                    message: "Downloading".to_string(),
+                    error: None,
+                    started_at: now_rfc3339(),
+                    updated_at: now_rfc3339(),
+                },
+            );
+        }
+        let conflict = start_install_core(
+            Arc::clone(&state),
+            InstallCoreReq {
+                engine: EngineType::Camoucat,
+                version: None,
+                activate: true,
+            },
+        )
+        .await;
+        assert!(matches!(conflict, Err(AppError::Conflict(_))));
+
+        // Mock HTTP server returning 416 when Range header is present, then 200 on full retry.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.to_ascii_lowercase().contains("range:") {
+                    sock.write_all(
+                        b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .expect("write 416");
+                } else {
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                    )
+                    .await
+                    .expect("write 200");
+                }
+            }
+        });
+
+        let stale_dl = state.paths.cores_dir.join("stale.download");
+        fs::write(&stale_dl, b"oversized-stale-bytes-larger-than-10").expect("write stale");
+
+        let rel = RemoteReleaseInfo {
+            engine: EngineType::Chromium,
+            version: "136.0".to_string(),
+            tag_name: "v136.0".to_string(),
+            asset_name: "chromium-win.zip".to_string(),
+            download_url: format!("http://127.0.0.1:{port}/chromium-win.zip"),
+            size_bytes: 10,
+            sha256: None,
+            published_at: None,
+            prerelease: false,
+        };
+        download_with_resume(&state, "in-flight-1", &rel, &stale_dl)
+            .await
+            .expect("416 recovery download");
+        assert_eq!(fs::read(&stale_dl).expect("read"), b"0123456789");
+        server.await.expect("server ok");
     }
 }

@@ -620,6 +620,12 @@ impl Database {
         Ok(())
     }
 
+    pub fn delete_setting_raw(&self, key: &str) -> AppResult<bool> {
+        let conn = self.lock()?;
+        let affected = conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(affected > 0)
+    }
+
     pub fn get_app_settings(&self) -> AppResult<AppSettings> {
         match self.get_setting_raw(APP_SETTINGS_KEY)? {
             Some(raw) => Ok(serde_json::from_str(&raw)?),

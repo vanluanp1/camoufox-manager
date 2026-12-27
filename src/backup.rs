@@ -1049,6 +1049,12 @@ fn restore_full_blocking(
     remove_sqlite_temp_files(&tmp_db_path);
     let (src_profiles, src_proxies, src_cores, src_backups, src_settings) = restored_data?;
 
+    // Validate all restored profiles upfront before touching live DB or profile directories.
+    for profile in &src_profiles {
+        validate_safe_profile_id(&profile.id)?;
+        resolve_profile_dir_strict(paths, &profile.user_data_rel_path)?;
+    }
+
     // Create automatic pre-restore safety snapshot of the live manager.db via VACUUM INTO.
     let safety_filename = format!("pre-restore-{}.db", Utc::now().format("%Y%m%d-%H%M%S"));
     let safety_path = paths.backups_dir.join(&safety_filename);
@@ -1057,78 +1063,112 @@ fn restore_full_blocking(
 
     // Extract profile directories into staged paths first, then swap into place.
     let mut staged_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for profile in &src_profiles {
-        let dest_dir = paths.resolve_rel(&profile.user_data_rel_path)?;
-        let stage_dir =
-            paths
+    let stage_res = (|| -> AppResult<()> {
+        for profile in &src_profiles {
+            let dest_dir = resolve_profile_dir_strict(paths, &profile.user_data_rel_path)?;
+            let stage_dir = paths
                 .profiles_dir
-                .join(format!(".restore-stage-{}-{}", profile.id, Uuid::new_v4()));
-        fs::create_dir_all(&stage_dir)?;
-        extract_profile_subtree(archive, &profile.id, &stage_dir)?;
-        staged_dirs.push((stage_dir, dest_dir));
+                .join(format!(".restore-stage-{}", Uuid::new_v4()));
+            fs::create_dir_all(&stage_dir)?;
+            staged_dirs.push((stage_dir.clone(), dest_dir));
+            extract_profile_subtree(archive, &profile.id, &stage_dir)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        for (stage_dir, _) in &staged_dirs {
+            let _ = fs::remove_dir_all(stage_dir);
+        }
+        return Err(err);
     }
 
     // Synchronize live Database handle cleanly (safe on both Linux & Windows without fighting WAL locks).
-    let existing_profiles = db.list_profiles(None)?;
-    let existing_profile_ids: Vec<String> =
-        existing_profiles.iter().map(|p| p.id.clone()).collect();
-    if !existing_profile_ids.is_empty() {
-        db.bulk_delete_profiles(&existing_profile_ids)?;
-    }
+    let db_sync_res = (|| -> AppResult<()> {
+        let existing_profiles = db.list_profiles(None)?;
+        let existing_profile_ids: Vec<String> =
+            existing_profiles.iter().map(|p| p.id.clone()).collect();
+        if !existing_profile_ids.is_empty() {
+            db.bulk_delete_profiles(&existing_profile_ids)?;
+        }
 
-    for proxy in db.list_proxies()? {
-        db.delete_proxy(&proxy.id)?;
-    }
+        for proxy in db.list_proxies()? {
+            db.delete_proxy(&proxy.id)?;
+        }
 
-    // Preserve valid local host browser cores and drop stale/missing core rows rather than
-    // wiping host cores with foreign-OS or empty backup `core_versions`.
-    let mut active_by_engine: HashMap<EngineType, String> = HashMap::new();
-    for core in db.list_core_versions(None)? {
-        if core_binary_exists_on_host(paths, &core) {
-            if core.is_active {
-                active_by_engine.insert(core.engine, core.version.clone());
+        // Preserve valid local host browser cores and drop stale/missing core rows rather than
+        // wiping host cores with foreign-OS or empty backup `core_versions`.
+        let mut active_by_engine: HashMap<EngineType, String> = HashMap::new();
+        for core in db.list_core_versions(None)? {
+            if core_binary_exists_on_host(paths, &core) {
+                if core.is_active {
+                    active_by_engine.insert(core.engine, core.version.clone());
+                }
+            } else {
+                let _ = db.delete_core_version(core.engine, &core.version)?;
             }
-        } else {
-            let _ = db.delete_core_version(core.engine, &core.version)?;
         }
-    }
 
-    if !src_proxies.is_empty() {
-        db.create_proxies_batch(&src_proxies)?;
-    }
+        if !src_proxies.is_empty() {
+            db.create_proxies_batch(&src_proxies)?;
+        }
 
-    for profile in &src_profiles {
-        db.create_profile(profile)?;
-    }
+        for profile in &src_profiles {
+            db.create_profile(profile)?;
+        }
 
-    for core in &src_cores {
-        if core_binary_exists_on_host(paths, core) {
-            db.upsert_core_version(core)?;
-            if core.is_active && !active_by_engine.contains_key(&core.engine) {
-                let _ = db.set_active_core(core.engine, &core.version)?;
-                active_by_engine.insert(core.engine, core.version.clone());
+        for core in &src_cores {
+            if core_binary_exists_on_host(paths, core) {
+                // Never insert a second `is_active = 1` row via upsert; let `set_active_core` own activation.
+                let mut normalized_core = core.clone();
+                normalized_core.is_active = false;
+                db.upsert_core_version(&normalized_core)?;
+                if core.is_active && !active_by_engine.contains_key(&core.engine) {
+                    let _ = db.set_active_core(core.engine, &core.version)?;
+                    active_by_engine.insert(core.engine, core.version.clone());
+                }
+            } else {
+                tracing::info!(
+                    engine = %core.engine,
+                    version = %core.version,
+                    rel_path = %core.rel_path,
+                    "skipping backed-up core_version absent on current host"
+                );
             }
-        } else {
-            tracing::info!(
-                engine = %core.engine,
-                version = %core.version,
-                rel_path = %core.rel_path,
-                "skipping backed-up core_version absent on current host"
-            );
         }
-    }
 
-    for (key, val) in &src_settings {
-        db.set_setting_raw(key, val)?;
-    }
-
-    for bak in &src_backups {
-        if db.get_backup_by_filename(&bak.filename)?.is_none() {
-            let _ = db.insert_backup(bak);
+        for (key, val) in &src_settings {
+            if cross_os_migration && is_host_core_cache_setting_key(key) {
+                continue;
+            }
+            db.set_setting_raw(key, val)?;
         }
-    }
+        if cross_os_migration {
+            for cache_key in [
+                "core_remote_camoucat",
+                "core_remote_chromium",
+                "core_etag_camoucat",
+                "core_etag_chromium",
+                "core_last_checked_at",
+            ] {
+                let _ = db.delete_setting_raw(cache_key);
+            }
+        }
 
-    db.migrate()?;
+        for bak in &src_backups {
+            if db.get_backup_by_filename(&bak.filename)?.is_none() {
+                let _ = db.insert_backup(bak);
+            }
+        }
+
+        db.migrate()?;
+        Ok(())
+    })();
+    if let Err(err) = db_sync_res {
+        for (stage_dir, _) in &staged_dirs {
+            let _ = fs::remove_dir_all(stage_dir);
+        }
+        return Err(err);
+    }
 
     // Commit staged profile directories to their final paths.
     for (stage_dir, dest_dir) in staged_dirs {
@@ -1375,6 +1415,52 @@ fn read_archive_cookies(
     let cookies: Vec<CookieItem> = serde_json::from_str(&text)
         .map_err(|err| AppError::BadRequest(format!("invalid {entry_name}: {err}")))?;
     Ok(Some(cookies))
+}
+
+fn validate_safe_profile_id(profile_id: &str) -> AppResult<()> {
+    let trimmed = profile_id.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+    {
+        return Err(AppError::BadRequest(format!(
+            "unsafe profile id in backup archive rejected: {profile_id}"
+        )));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(AppError::BadRequest(format!(
+            "profile id must be a single path segment: {profile_id}"
+        ))),
+    }
+}
+
+/// Resolve a backup profile's `user_data_rel_path` strictly as a direct child of `data/profiles/`
+/// so a crafted archive can never overwrite `data/cores/`, `data/backups/`, or `data/manager.db`.
+fn resolve_profile_dir_strict(paths: &AppPaths, rel: &str) -> AppResult<PathBuf> {
+    let resolved = paths.resolve_rel(rel)?;
+    if resolved.parent() != Some(paths.profiles_dir.as_path()) {
+        return Err(AppError::BadRequest(format!(
+            "profile user_data_rel_path must reside strictly inside profiles/<id>: {rel}"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn is_host_core_cache_setting_key(key: &str) -> bool {
+    matches!(
+        key,
+        "core_remote_camoucat"
+            | "core_remote_chromium"
+            | "core_etag_camoucat"
+            | "core_etag_chromium"
+            | "core_last_checked_at"
+    )
 }
 
 fn core_binary_exists_on_host(paths: &AppPaths, core: &crate::models::CoreVersion) -> bool {
@@ -2981,6 +3067,181 @@ mod tests {
         assert!(
             !chrome_cores.iter().any(|c| c.version == "999.0-foreign"),
             "foreign missing core must not be restored on this host: {chrome_cores:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_restore_rejects_path_escape_profile_paths_and_prevents_duplicate_active_cores() {
+        let (_tmp, state) = init_test_state();
+
+        // 1. Seed a real local core under data/cores/camoucat/159.0-a/ to make sure it cannot be overwritten.
+        let core_a_dir = state.paths.cores_dir.join("camoucat").join("159.0-a");
+        fs::create_dir_all(&core_a_dir).expect("mkdir core_a");
+        let core_a_bin = crate::engine::engine_for(EngineType::Camoucat).binary_path(&core_a_dir);
+        fs::write(&core_a_bin, b"legit-core-a").expect("write core_a");
+
+        // Build a malicious full backup whose db/manager.db points user_data_rel_path at `cores/camoucat/159.0-a`.
+        let evil_tmp_db = state.paths.backups_dir.join(".evil-src.db");
+        {
+            let evil_db = Database::open(&evil_tmp_db).expect("evil db");
+            let mut evil_prof = make_profile(EngineType::Camoucat, "Evil", None);
+            evil_prof.user_data_rel_path = "cores/camoucat/159.0-a".to_string();
+            evil_db.create_profile(&evil_prof).expect("insert evil");
+            drop(evil_db);
+        }
+        let evil_zip_path = state.paths.backups_dir.join("evil-core-overwrite.zip");
+        {
+            let file = File::create(&evil_zip_path).expect("zip");
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let manifest = BackupManifest {
+                schema_version: BACKUP_SCHEMA_VERSION,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                source_os: OsTarget::current_host(),
+                mode: BackupMode::Full,
+                exclude_cache: true,
+                cross_os_cookies: false,
+                profile_ids: vec!["evil".to_string()],
+                db_included: true,
+                created_at: now_rfc3339(),
+            };
+            zip.start_file("manifest.json", opts).expect("manifest");
+            zip.write_all(&serde_json::to_vec(&manifest).expect("json"))
+                .expect("w");
+            zip.start_file("db/manager.db", opts).expect("db");
+            zip.write_all(&fs::read(&evil_tmp_db).expect("read db"))
+                .expect("w");
+            zip.finish().expect("finish");
+        }
+        remove_sqlite_temp_files(&evil_tmp_db);
+
+        let err = restore_backup(
+            &state,
+            &RestoreBackupReq {
+                filename: "evil-core-overwrite.zip".to_string(),
+                mode: RestoreMode::Full,
+                password: None,
+                confirm: true,
+            },
+        )
+        .await;
+        assert!(
+            matches!(err, Err(AppError::BadRequest(_))),
+            "expected BadRequest for non-profiles user_data_rel_path, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&core_a_bin).expect("core intact"),
+            b"legit-core-a",
+            "host core binary must remain untouched"
+        );
+
+        // 2. Duplicate active cores check: host has 159.0-a active, backup has 158.0-b active (also on disk).
+        let core_b_dir = state.paths.cores_dir.join("camoucat").join("158.0-b");
+        fs::create_dir_all(&core_b_dir).expect("mkdir core_b");
+        let core_b_bin = crate::engine::engine_for(EngineType::Camoucat).binary_path(&core_b_dir);
+        fs::write(&core_b_bin, b"legit-core-b").expect("write core_b");
+
+        let bak_db_path = state.paths.backups_dir.join(".dup-core-src.db");
+        {
+            let bdb = Database::open(&bak_db_path).expect("bak db");
+            bdb.upsert_core_version(&crate::models::CoreVersion {
+                id: None,
+                engine: EngineType::Camoucat,
+                version: "158.0-b".to_string(),
+                channel: "managed".to_string(),
+                rel_path: "cores/camoucat/158.0-b".to_string(),
+                binary_rel_path: "cores/camoucat/158.0-b/camoucat".to_string(),
+                sha256: None,
+                size_bytes: 12,
+                is_active: true,
+                installed_at: now_rfc3339(),
+                metadata: serde_json::json!({}),
+            })
+            .expect("upsert b");
+            bdb.set_active_core(EngineType::Camoucat, "158.0-b")
+                .expect("act b");
+            // Also seed foreign core_remote cache to verify cross-OS restore clears it.
+            bdb.set_setting_raw("core_remote_camoucat", r#"{"asset_name":"foreign.zip"}"#)
+                .expect("set remote");
+            bdb.set_setting_raw("core_etag_camoucat", "W/\"foreign-etag\"")
+                .expect("set etag");
+            drop(bdb);
+        }
+
+        let foreign_os = if OsTarget::current_host() == OsTarget::Windows {
+            OsTarget::Linux
+        } else {
+            OsTarget::Windows
+        };
+        let dup_zip_path = state.paths.backups_dir.join("dup-active-core.zip");
+        {
+            let file = File::create(&dup_zip_path).expect("zip");
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let manifest = BackupManifest {
+                schema_version: BACKUP_SCHEMA_VERSION,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                source_os: foreign_os,
+                mode: BackupMode::Full,
+                exclude_cache: true,
+                cross_os_cookies: false,
+                profile_ids: Vec::new(),
+                db_included: true,
+                created_at: now_rfc3339(),
+            };
+            zip.start_file("manifest.json", opts).expect("manifest");
+            zip.write_all(&serde_json::to_vec(&manifest).expect("json"))
+                .expect("w");
+            zip.start_file("db/manager.db", opts).expect("db");
+            zip.write_all(&fs::read(&bak_db_path).expect("read db"))
+                .expect("w");
+            zip.finish().expect("finish");
+        }
+        remove_sqlite_temp_files(&bak_db_path);
+
+        // On live host, activate 159.0-a before restoring.
+        crate::core_manager::discover_installed_cores(&state).expect("discover");
+        state
+            .db
+            .set_active_core(EngineType::Camoucat, "159.0-a")
+            .expect("activate a");
+
+        restore_backup(
+            &state,
+            &RestoreBackupReq {
+                filename: "dup-active-core.zip".to_string(),
+                mode: RestoreMode::Full,
+                password: None,
+                confirm: true,
+            },
+        )
+        .await
+        .expect("restore dup-active-core");
+
+        let camou_cores = state
+            .db
+            .list_core_versions(Some(EngineType::Camoucat))
+            .expect("list");
+        let active_count = camou_cores.iter().filter(|c| c.is_active).count();
+        assert_eq!(
+            active_count, 1,
+            "must have exactly one active Camoucat core, got: {camou_cores:?}"
+        );
+        assert!(
+            state
+                .db
+                .get_setting_raw("core_remote_camoucat")
+                .expect("get")
+                .is_none(),
+            "cross-OS full restore must clear foreign core_remote cache"
+        );
+        assert!(
+            state
+                .db
+                .get_setting_raw("core_etag_camoucat")
+                .expect("get")
+                .is_none(),
+            "cross-OS full restore must clear foreign core_etag cache"
         );
     }
 }

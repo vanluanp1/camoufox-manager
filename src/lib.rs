@@ -408,6 +408,9 @@ pub mod service {
         let mut fp = req.fingerprint.unwrap_or_else(|| {
             fingerprint::generate_fingerprint(req.engine, os_target, active_core_ver.as_deref())
         });
+        if let Some(chrom) = fp.chromium.as_ref() {
+            engine::validate_extra_args(&chrom.extra_args, false)?;
+        }
         if let Some(proxy) = &attached_proxy {
             apply_proxy_geo_if_available(&mut fp, proxy);
         }
@@ -504,6 +507,9 @@ pub mod service {
 
         if let Some(mut fp) = req.fingerprint {
             fp.os = profile.os_target;
+            if let Some(chrom) = fp.chromium.as_ref() {
+                engine::validate_extra_args(&chrom.extra_args, false)?;
+            }
             if let Some(proxy) = &attached_proxy_for_geo {
                 apply_proxy_geo_if_available(&mut fp, proxy);
             }
@@ -667,6 +673,39 @@ pub mod service {
         get_profile_view(state, profile_id).await
     }
 
+    /// Generate a fresh fingerprint preview without mutating any profile in SQLite.
+    pub fn preview_fingerprint(
+        state: &AppState,
+        engine: EngineType,
+        os_target: OsTarget,
+        core_policy: CorePolicy,
+        pinned_core_version: Option<&str>,
+        proxy_id: Option<&str>,
+    ) -> AppResult<crate::models::FingerprintConfig> {
+        let active_ver = match core_policy {
+            CorePolicy::Pin => pinned_core_version
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    state
+                        .db
+                        .get_active_core(engine)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.version)
+                }),
+            CorePolicy::Auto => state.db.get_active_core(engine)?.map(|c| c.version),
+        };
+        let mut fp = fingerprint::generate_fingerprint(engine, os_target, active_ver.as_deref());
+        if let Some(pid) = proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(proxy) = state.db.get_proxy(pid)? {
+                apply_proxy_geo_if_available(&mut fp, &proxy);
+            }
+        }
+        Ok(fp)
+    }
+
     pub async fn delete_profile(state: &AppState, profile_id: &str) -> AppResult<bool> {
         let Some(profile) = state.db.get_profile(profile_id)? else {
             return Ok(false);
@@ -761,62 +800,13 @@ pub mod service {
         args: &[String],
         enable_debug: bool,
     ) -> AppResult<Vec<String>> {
-        const ALWAYS_BLOCKED: &[&str] = &[
-            "-profile",
-            "--profile",
-            "--user-data-dir",
-            "--proxy-server",
-            "--proxy-pac-url",
-            "--no-proxy-server",
-            "--host-resolver-rules",
-        ];
-        const DEBUG_BLOCKED: &[&str] = &[
-            "--remote-debugging-port",
-            "-remote-debugging-port",
-            "--remote-debugging-pipe",
-            "-remote-debugging-pipe",
-            "--remote-debugging-address",
-            "--remote-allow-origins",
-            "-marionette",
-            "--marionette",
-            "-start-debugger-server",
-            "--start-debugger-server",
-            "-jsdebugger",
-            "--devtools",
-            "-devtools",
-            "--inspect",
-            "--inspect-brk",
-        ];
-
-        let mut cleaned = Vec::with_capacity(args.len());
-        for raw in args {
-            let arg = raw.trim();
-            if arg.is_empty() {
-                continue;
-            }
-            if arg.chars().any(char::is_control) {
-                return Err(AppError::BadRequest(
-                    "extra_args must not contain control characters".to_string(),
-                ));
-            }
-            let flag_key = arg.split('=').next().unwrap_or(arg).to_ascii_lowercase();
-            if ALWAYS_BLOCKED.contains(&flag_key.as_str()) {
-                return Err(AppError::BadRequest(format!(
-                    "extra_args flag '{flag_key}' is reserved by profile isolation"
-                )));
-            }
-            if !enable_debug
-                && (DEBUG_BLOCKED.contains(&flag_key.as_str())
-                    || flag_key.starts_with("--remote-debugging")
-                    || flag_key.starts_with("-remote-debugging"))
-            {
-                return Err(AppError::BadRequest(format!(
-                    "extra_args flag '{flag_key}' requires enable_debug: true (ADR-0002)"
-                )));
-            }
-            cleaned.push(arg.to_string());
-        }
-        Ok(cleaned)
+        engine::validate_extra_args(args, enable_debug)?;
+        Ok(args
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty())
+            .map(ToString::to_string)
+            .collect())
     }
 
     /// Validate a structured proxy hostname / IPv4 / IPv6 address (rejects whitespace, empty, or malformed literals).
@@ -985,7 +975,12 @@ pub mod service {
             }
         }
 
-        let _watcher = process::spawn_exit_watcher(Arc::clone(&state), profile.id.clone(), managed);
+        let _watcher = process::spawn_exit_watcher(
+            Arc::clone(&state),
+            profile.id.clone(),
+            managed,
+            Some(relay_port),
+        );
         let _ = state.db.touch_profile_launched(&profile.id, &started_at);
 
         tracing::info!(

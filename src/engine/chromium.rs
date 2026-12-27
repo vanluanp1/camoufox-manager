@@ -167,6 +167,7 @@ impl BrowserEngine for ChromiumEngine {
                 args.push(format!("--timezone={tz}"));
             }
 
+            validate_extra_args(&chrom.extra_args, ctx.debug_port.is_some())?;
             for extra in &chrom.extra_args {
                 if !extra.trim().is_empty() {
                     args.push(extra.clone());
@@ -399,5 +400,33 @@ mod tests {
             spec.args.last().map(String::as_str),
             Some("https://browserscan.net/")
         );
+    }
+
+    #[test]
+    fn stored_chromium_extra_args_cannot_bypass_adr0002_or_isolation() {
+        use crate::error::AppError;
+
+        let engine = ChromiumEngine;
+        for bad_flag in [
+            "--remote-debugging-port=19222",
+            "--remote-debugging-address=0.0.0.0",
+            "--user-data-dir=/tmp/hijack",
+            "--no-proxy-server",
+            "--proxy-server=http://1.2.3.4:8080",
+            "--host-resolver-rules=MAP * 1.2.3.4",
+        ] {
+            let mut ctx = sample_context(None, Some(41234));
+            ctx.profile
+                .fingerprint
+                .chromium
+                .as_mut()
+                .expect("chromium fp")
+                .extra_args = vec![bad_flag.to_string()];
+            let err = engine.build_launch_spec(&ctx).err();
+            assert!(
+                matches!(err, Some(AppError::BadRequest(_))),
+                "stored chrom.extra_args={bad_flag} must be rejected"
+            );
+        }
     }
 }

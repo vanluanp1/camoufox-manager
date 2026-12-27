@@ -816,11 +816,8 @@ impl CamoufoxApp {
                                         .on_hover_text("Chỉnh sửa Profile")
                                         .clicked()
                                     {
-                                        let dbg = self
-                                            .debug_prefs
-                                            .get(&pid)
-                                            .copied()
-                                            .unwrap_or(view.debug_enabled);
+                                        let dbg =
+                                            self.debug_prefs.get(&pid).copied().unwrap_or(false);
                                         self.profiles_ui.editor =
                                             Some(ProfileEditorModal::from_profile(view, dbg));
                                     }
@@ -1815,7 +1812,11 @@ impl CamoufoxApp {
         });
     }
 
-    fn spawn_quick_arrange(&self, ctx: &egui::Context, cols: Option<u32>, rows: Option<u32>) {
+    fn spawn_quick_arrange(&mut self, ctx: &egui::Context, cols: Option<u32>, rows: Option<u32>) {
+        if self.tiling_busy {
+            return;
+        }
+        self.tiling_busy = true;
         let gap = self.settings.default_grid_gap;
         let state = Arc::clone(&self.state);
         let tx = self.tx.clone();

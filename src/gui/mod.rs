@@ -91,7 +91,10 @@ pub enum GuiEvent {
     SyncStatusLoaded(SyncStatus),
     BackupsLoaded(Result<Vec<BackupInfo>, String>),
     SettingsLoaded(Result<AppSettings, String>),
-    SettingsSaved(Result<AppSettings, String>),
+    SettingsSaved {
+        from_global_panel: bool,
+        result: Result<AppSettings, String>,
+    },
     DiagnosticsLoaded(Result<DiagnosticsResponse, String>),
     ProfileSaved {
         result: Result<ProfileView, String>,
@@ -156,6 +159,7 @@ pub struct CamoufoxApp {
     pub(crate) tiling_busy: bool,
     pub(crate) creating_backup: bool,
     pub(crate) restoring_backup: bool,
+    pub(crate) saving_settings: bool,
     pub(crate) pending_core_task_ids: HashMap<EngineType, String>,
     pub(crate) active_core_tasks: HashMap<EngineType, CoreTaskStatus>,
 
@@ -230,6 +234,7 @@ impl CamoufoxApp {
             tiling_busy: false,
             creating_backup: false,
             restoring_backup: false,
+            saving_settings: false,
             pending_core_task_ids: HashMap::new(),
             active_core_tasks: HashMap::new(),
             profiles_ui: profiles::ProfilesViewState::default(),
@@ -419,7 +424,16 @@ impl CamoufoxApp {
         });
     }
 
-    pub(crate) fn spawn_save_settings(&self, ctx: &egui::Context, settings: AppSettings) {
+    pub(crate) fn spawn_save_settings(
+        &mut self,
+        ctx: &egui::Context,
+        settings: AppSettings,
+        from_global_panel: bool,
+    ) {
+        if self.saving_settings {
+            return;
+        }
+        self.saving_settings = true;
         let state = Arc::clone(&self.state);
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
@@ -431,7 +445,10 @@ impl CamoufoxApp {
             .await
             .map_err(|e| format!("task join error: {e}"))
             .and_then(|r| r.map_err(|e| e.to_string()));
-            let _ = tx.send(GuiEvent::SettingsSaved(res));
+            let _ = tx.send(GuiEvent::SettingsSaved {
+                from_global_panel,
+                result: res,
+            });
             ctx_clone.request_repaint();
         });
     }
@@ -626,14 +643,29 @@ impl CamoufoxApp {
                     self.push_toast(ToastKind::Error, format!("Không tải được cài đặt: {err}"));
                 }
 
-                GuiEvent::SettingsSaved(Ok(s)) => {
+                GuiEvent::SettingsSaved {
+                    from_global_panel,
+                    result: Ok(s),
+                } => {
+                    self.saving_settings = false;
                     self.settings = s.clone();
-                    self.mcp_ui.settings_draft = s.clone();
-                    self.mcp_ui.settings_dirty = false;
+                    if from_global_panel {
+                        self.mcp_ui.settings_draft = s.clone();
+                        self.mcp_ui.settings_dirty = false;
+                    } else if !self.mcp_ui.settings_dirty {
+                        self.mcp_ui.settings_draft = s.clone();
+                    } else {
+                        // Keep unsaved Global Settings edits intact; only mirror the toggled flag.
+                        self.mcp_ui.settings_draft.auto_update_cores = s.auto_update_cores;
+                    }
                     self.sync_ui.apply_settings_defaults(&s);
                     self.push_toast(ToastKind::Success, "Đã lưu cài đặt hệ thống.");
                 }
-                GuiEvent::SettingsSaved(Err(err)) => {
+                GuiEvent::SettingsSaved {
+                    from_global_panel: _,
+                    result: Err(err),
+                } => {
+                    self.saving_settings = false;
                     self.push_toast(ToastKind::Error, format!("Lưu cài đặt thất bại: {err}"));
                 }
 
@@ -890,6 +922,8 @@ impl CamoufoxApp {
                     self.spawn_refresh_profiles(ctx);
                     self.spawn_refresh_proxies(ctx);
                     self.spawn_refresh_settings(ctx);
+                    self.spawn_refresh_cores(ctx);
+                    self.spawn_refresh_backups(ctx);
                 }
                 GuiEvent::BackupRestored(Err(err)) => {
                     self.restoring_backup = false;
