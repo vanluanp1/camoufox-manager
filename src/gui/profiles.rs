@@ -100,7 +100,14 @@ impl ProfileEditorModal {
     }
 
     pub fn regenerate_fingerprint(&mut self, active_ver: Option<&str>) {
-        let ver = match self.core_policy {
+        let ver = self.effective_core_version(active_ver);
+        let fp = fingerprint::generate_fingerprint(self.engine, self.os_target, ver);
+        self.fingerprint_json = serde_json::to_string_pretty(&fp).unwrap_or_default();
+        self.fingerprint = fp;
+    }
+
+    pub fn effective_core_version<'a>(&'a self, active_ver: Option<&'a str>) -> Option<&'a str> {
+        match self.core_policy {
             CorePolicy::Pin => {
                 let v = self.pinned_core_version.trim();
                 if v.is_empty() {
@@ -110,10 +117,19 @@ impl ProfileEditorModal {
                 }
             }
             CorePolicy::Auto => active_ver,
+        }
+    }
+
+    pub fn sync_fingerprint_core_version(&mut self, active_ver: Option<&str>) -> bool {
+        let Some(target_ver) = self.effective_core_version(active_ver).map(str::to_string) else {
+            return false;
         };
-        let fp = fingerprint::generate_fingerprint(self.engine, self.os_target, ver);
-        self.fingerprint_json = serde_json::to_string_pretty(&fp).unwrap_or_default();
-        self.fingerprint = fp;
+        let changed = fingerprint::smart_ua_sync(&mut self.fingerprint, self.engine, &target_ver);
+        if changed {
+            self.fingerprint_json =
+                serde_json::to_string_pretty(&self.fingerprint).unwrap_or_default();
+        }
+        changed
     }
 }
 
@@ -130,8 +146,14 @@ pub struct CookiesModalState {
 
 #[derive(Debug, Clone)]
 pub enum BulkAssignModal {
-    Proxy { selected_proxy_id: String },
-    Group { group_name: String },
+    Proxy {
+        ids: Vec<String>,
+        selected_proxy_id: String,
+    },
+    Group {
+        ids: Vec<String>,
+        group_name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -288,9 +310,20 @@ impl CamoufoxApp {
 
         ui.add_space(10.0);
 
-        // Contextual Bulk Action Bar
-        let selected_count = self.profiles_ui.selected_ids.len();
-        if selected_count > 0 {
+        // Filter profiles BEFORE Bulk Action Bar so bulk actions only target visible rows
+        let filtered = filter_profiles(
+            &self.profiles,
+            &self.profiles_ui.search,
+            self.profiles_ui.engine_filter,
+            &self.profiles_ui.group_filter,
+        );
+        let visible_selected_ids =
+            visible_selected_profile_ids(&filtered, &self.profiles_ui.selected_ids);
+
+        // Contextual Bulk Action Bar (scoped strictly to visible filtered rows)
+        if !visible_selected_ids.is_empty() {
+            let visible_count = visible_selected_ids.len();
+            let bulk_busy = self.bulk_busy;
             Frame::NONE
                 .fill(BG_INDIGO_SOFT)
                 .stroke(Stroke::new(1.0_f32, ACCENT_INDIGO))
@@ -300,113 +333,70 @@ impl CamoufoxApp {
                     ui.horizontal_wrapped(|ui| {
                         theme::pill_badge(
                             ui,
-                            &format!("{selected_count} đã chọn"),
+                            &format!("{visible_count} đã chọn"),
                             TEXT_PRIMARY,
                             ACCENT_INDIGO,
                         );
                         if theme::ghost_button(ui, "Bỏ chọn").clicked() {
-                            self.profiles_ui.selected_ids.clear();
+                            for id in &visible_selected_ids {
+                                self.profiles_ui.selected_ids.remove(id);
+                            }
                         }
                         ui.separator();
 
-                        let ids: Vec<String> =
-                            self.profiles_ui.selected_ids.iter().cloned().collect();
+                        ui.add_enabled_ui(!bulk_busy, |ui| {
+                            if theme::emerald_button(ui, "Mở").clicked() {
+                                self.spawn_bulk_profiles(
+                                    ctx,
+                                    BulkProfileReq {
+                                        action: BulkProfileAction::Launch,
+                                        ids: visible_selected_ids.clone(),
+                                        proxy_id: None,
+                                        group_name: None,
+                                        enable_debug: false,
+                                        confirm: false,
+                                    },
+                                );
+                            }
+                            if theme::amber_button(ui, "Đóng").clicked() {
+                                self.spawn_bulk_profiles(
+                                    ctx,
+                                    BulkProfileReq {
+                                        action: BulkProfileAction::Stop,
+                                        ids: visible_selected_ids.clone(),
+                                        proxy_id: None,
+                                        group_name: None,
+                                        enable_debug: false,
+                                        confirm: false,
+                                    },
+                                );
+                            }
+                            if theme::secondary_button(ui, "Gán Proxy").clicked() {
+                                self.profiles_ui.bulk_assign_modal = Some(BulkAssignModal::Proxy {
+                                    ids: visible_selected_ids.clone(),
+                                    selected_proxy_id: String::new(),
+                                });
+                            }
+                            if theme::secondary_button(ui, "Gán Nhóm").clicked() {
+                                self.profiles_ui.bulk_assign_modal = Some(BulkAssignModal::Group {
+                                    ids: visible_selected_ids.clone(),
+                                    group_name: String::new(),
+                                });
+                            }
+                            if theme::danger_button(ui, "Xóa").clicked() {
+                                self.profiles_ui.delete_confirm = Some(DeleteConfirmTarget::Bulk {
+                                    ids: visible_selected_ids.clone(),
+                                });
+                            }
+                        });
 
-                        if theme::emerald_button(ui, "Mở").clicked() {
-                            self.spawn_bulk_profiles(
-                                ctx,
-                                BulkProfileReq {
-                                    action: BulkProfileAction::Launch,
-                                    ids: ids.clone(),
-                                    proxy_id: None,
-                                    group_name: None,
-                                    enable_debug: false,
-                                    confirm: false,
-                                },
-                            );
-                        }
-                        if theme::amber_button(ui, "Đóng").clicked() {
-                            self.spawn_bulk_profiles(
-                                ctx,
-                                BulkProfileReq {
-                                    action: BulkProfileAction::Stop,
-                                    ids: ids.clone(),
-                                    proxy_id: None,
-                                    group_name: None,
-                                    enable_debug: false,
-                                    confirm: false,
-                                },
-                            );
-                        }
-                        if theme::secondary_button(ui, "Gán Proxy").clicked() {
-                            self.profiles_ui.bulk_assign_modal = Some(BulkAssignModal::Proxy {
-                                selected_proxy_id: String::new(),
-                            });
-                        }
-                        if theme::secondary_button(ui, "Gán Nhóm").clicked() {
-                            self.profiles_ui.bulk_assign_modal = Some(BulkAssignModal::Group {
-                                group_name: String::new(),
-                            });
-                        }
-                        if theme::danger_button(ui, "Xóa").clicked() {
-                            self.profiles_ui.delete_confirm =
-                                Some(DeleteConfirmTarget::Bulk { ids });
+                        if bulk_busy {
+                            ui.label(theme::muted_text("Đang xử lý hàng loạt...", 12.0));
                         }
                     });
                 });
             ui.add_space(10.0);
         }
-
-        // Filter profiles
-        let query = self.profiles_ui.search.trim().to_lowercase();
-        let filtered: Vec<ProfileView> = self
-            .profiles
-            .iter()
-            .filter(|v| {
-                let p = &v.profile;
-                match self.profiles_ui.engine_filter {
-                    EngineFilter::All => {}
-                    EngineFilter::Camoucat if p.engine != EngineType::Camoucat => return false,
-                    EngineFilter::Chromium if p.engine != EngineType::Chromium => return false,
-                    _ => {}
-                }
-                if !self.profiles_ui.group_filter.is_empty()
-                    && p.group_name != self.profiles_ui.group_filter
-                {
-                    return false;
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                let proxy_hay = v
-                    .proxy_summary
-                    .as_ref()
-                    .map(|px| {
-                        format!(
-                            "{}:{} {} {}",
-                            px.host,
-                            px.port,
-                            px.country.as_deref().unwrap_or(""),
-                            px.exit_ip.as_deref().unwrap_or("")
-                        )
-                    })
-                    .unwrap_or_default();
-                let hay = format!(
-                    "{} {} {} {} {} {} {} {}",
-                    p.name,
-                    p.notes,
-                    p.id,
-                    p.group_name,
-                    p.engine,
-                    p.os_target,
-                    p.tags.join(" "),
-                    proxy_hay
-                )
-                .to_lowercase();
-                hay.contains(&query)
-            })
-            .cloned()
-            .collect();
 
         // Profiles Table Card
         theme::card(ui, |ui| {
@@ -889,6 +879,7 @@ impl CamoufoxApp {
         let mut close_clicked = false;
         let mut submit_mode: Option<bool> = None; // Some(launch_after)
         let mut trigger_randomize = false;
+        let mut trigger_sync_core_ua = false;
 
         let active_ver_for_engine = self.active_version_for(modal.engine);
         let installed_versions = self.installed_versions_for(modal.engine);
@@ -988,6 +979,7 @@ impl CamoufoxApp {
                                         modal.engine = EngineType::Chromium;
                                     }
                                     if modal.engine != prev_eng {
+                                        modal.pinned_core_version.clear();
                                         trigger_randomize = true;
                                     }
                                 });
@@ -1074,6 +1066,8 @@ impl CamoufoxApp {
 
                             cols[1].vertical(|ui| {
                                 ui.label(theme::bold_text("Chính sách Core", 12.5, TEXT_PRIMARY));
+                                let prev_policy = modal.core_policy;
+                                let prev_pin = modal.pinned_core_version.clone();
                                 ui.horizontal(|ui| {
                                     if theme::segmented_button(
                                         ui,
@@ -1124,6 +1118,12 @@ impl CamoufoxApp {
                                                 });
                                         }
                                     });
+                                }
+                                if modal.core_policy != prev_policy
+                                    || (modal.core_policy == CorePolicy::Pin
+                                        && modal.pinned_core_version != prev_pin)
+                                {
+                                    trigger_sync_core_ua = true;
                                 }
                             });
                         });
@@ -1222,8 +1222,11 @@ impl CamoufoxApp {
                     });
             });
 
-        if close_clicked {
+        if close_clicked && !modal.saving {
             keep_open = false;
+        }
+        if modal.saving {
+            keep_open = true;
         }
 
         if trigger_randomize {
@@ -1231,6 +1234,11 @@ impl CamoufoxApp {
                 .active_version_for(modal.engine)
                 .or(active_ver_for_engine);
             modal.regenerate_fingerprint(ver.as_deref());
+        } else if trigger_sync_core_ua {
+            let ver = self
+                .active_version_for(modal.engine)
+                .or(active_ver_for_engine);
+            modal.sync_fingerprint_core_version(ver.as_deref());
         }
 
         if let Some(launch_after) = submit_mode {
@@ -1458,6 +1466,8 @@ impl CamoufoxApp {
                                         {
                                             do_import = true;
                                         }
+                                    });
+                                    ui.add_enabled_ui(!modal.importing, |ui| {
                                         if theme::ghost_button(ui, "Đóng").clicked() {
                                             close_clicked = true;
                                         }
@@ -1468,8 +1478,11 @@ impl CamoufoxApp {
                     });
             });
 
-        if close_clicked {
+        if close_clicked && !modal.importing {
             keep_open = false;
+        }
+        if modal.importing {
+            keep_open = true;
         }
 
         if do_copy {
@@ -1524,8 +1537,11 @@ impl CamoufoxApp {
         let Some(mut modal) = self.profiles_ui.bulk_assign_modal.take() else {
             return;
         };
-        let count = self.profiles_ui.selected_ids.len();
-        let ids: Vec<String> = self.profiles_ui.selected_ids.iter().cloned().collect();
+        let ids: Vec<String> = match &modal {
+            BulkAssignModal::Proxy { ids, .. } | BulkAssignModal::Group { ids, .. } => ids.clone(),
+        };
+        let count = ids.len();
+        let bulk_busy = self.bulk_busy;
         let proxies_snapshot = self.proxies.clone();
 
         let title = match modal {
@@ -1552,7 +1568,9 @@ impl CamoufoxApp {
                 ui.add_space(8.0);
 
                 match &mut modal {
-                    BulkAssignModal::Proxy { selected_proxy_id } => {
+                    BulkAssignModal::Proxy {
+                        selected_proxy_id, ..
+                    } => {
                         let label = if selected_proxy_id.is_empty() {
                             "Direct (Gỡ Proxy)".to_string()
                         } else {
@@ -1593,7 +1611,7 @@ impl CamoufoxApp {
                                 }
                             });
                     }
-                    BulkAssignModal::Group { group_name } => {
+                    BulkAssignModal::Group { group_name, .. } => {
                         ui.add(
                             egui::TextEdit::singleline(group_name)
                                 .desired_width(f32::INFINITY)
@@ -1605,36 +1623,49 @@ impl CamoufoxApp {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::primary_button(ui, "Áp dụng").clicked() {
-                            match &modal {
-                                BulkAssignModal::Proxy { selected_proxy_id } => {
-                                    let px = if selected_proxy_id.is_empty() {
-                                        None
-                                    } else {
-                                        Some(selected_proxy_id.clone())
-                                    };
-                                    apply_req = Some(BulkProfileReq {
-                                        action: BulkProfileAction::AssignProxy,
-                                        ids: ids.clone(),
-                                        proxy_id: px,
-                                        group_name: None,
-                                        enable_debug: false,
-                                        confirm: false,
-                                    });
+                        ui.add_enabled_ui(!bulk_busy && !ids.is_empty(), |ui| {
+                            if theme::primary_button(
+                                ui,
+                                if bulk_busy {
+                                    "Đang áp dụng..."
+                                } else {
+                                    "Áp dụng"
+                                },
+                            )
+                            .clicked()
+                            {
+                                match &modal {
+                                    BulkAssignModal::Proxy {
+                                        selected_proxy_id, ..
+                                    } => {
+                                        let px = if selected_proxy_id.is_empty() {
+                                            None
+                                        } else {
+                                            Some(selected_proxy_id.clone())
+                                        };
+                                        apply_req = Some(BulkProfileReq {
+                                            action: BulkProfileAction::AssignProxy,
+                                            ids: ids.clone(),
+                                            proxy_id: px,
+                                            group_name: None,
+                                            enable_debug: false,
+                                            confirm: false,
+                                        });
+                                    }
+                                    BulkAssignModal::Group { group_name, .. } => {
+                                        apply_req = Some(BulkProfileReq {
+                                            action: BulkProfileAction::AssignGroup,
+                                            ids: ids.clone(),
+                                            proxy_id: None,
+                                            group_name: Some(group_name.trim().to_string()),
+                                            enable_debug: false,
+                                            confirm: false,
+                                        });
+                                    }
                                 }
-                                BulkAssignModal::Group { group_name } => {
-                                    apply_req = Some(BulkProfileReq {
-                                        action: BulkProfileAction::AssignGroup,
-                                        ids: ids.clone(),
-                                        proxy_id: None,
-                                        group_name: Some(group_name.trim().to_string()),
-                                        enable_debug: false,
-                                        confirm: false,
-                                    });
-                                }
+                                close_clicked = true;
                             }
-                            close_clicked = true;
-                        }
+                        });
                         if theme::ghost_button(ui, "Hủy").clicked() {
                             close_clicked = true;
                         }
@@ -1662,6 +1693,8 @@ impl CamoufoxApp {
         let mut keep_open = true;
         let mut close_clicked = false;
         let mut confirmed = false;
+        let is_bulk = matches!(target, DeleteConfirmTarget::Bulk { .. });
+        let bulk_busy = self.bulk_busy;
 
         let msg = match &target {
             DeleteConfirmTarget::Single { name, .. } => format!(
@@ -1685,10 +1718,12 @@ impl CamoufoxApp {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::danger_button(ui, "Xóa vĩnh viễn").clicked() {
-                            confirmed = true;
-                            close_clicked = true;
-                        }
+                        ui.add_enabled_ui(!(is_bulk && bulk_busy), |ui| {
+                            if theme::danger_button(ui, "Xóa vĩnh viễn").clicked() {
+                                confirmed = true;
+                                close_clicked = true;
+                            }
+                        });
                         if theme::ghost_button(ui, "Hủy").clicked() {
                             close_clicked = true;
                         }
@@ -1797,17 +1832,29 @@ impl CamoufoxApp {
         });
     }
 
-    pub fn spawn_bulk_profiles(&self, ctx: &egui::Context, req: BulkProfileReq) {
+    pub fn spawn_bulk_profiles(&mut self, ctx: &egui::Context, req: BulkProfileReq) {
+        if self.bulk_busy {
+            return;
+        }
+        self.bulk_busy = true;
         let action = req.action;
+        let remove_selected_ids = if action == BulkProfileAction::Delete {
+            req.ids.clone()
+        } else {
+            Vec::new()
+        };
         let state = Arc::clone(&self.state);
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         self.rt.spawn(async move {
-            let res = service::bulk_profiles(state, req)
+            let result = service::bulk_profiles(state, req)
                 .await
                 .map(|val| summarize_bulk_result(action, &val))
                 .map_err(|e| e.to_string());
-            let _ = tx.send(GuiEvent::BulkProfilesDone(res));
+            let _ = tx.send(GuiEvent::BulkProfilesDone {
+                remove_selected_ids,
+                result,
+            });
             ctx_clone.request_repaint();
         });
     }
@@ -1918,5 +1965,146 @@ fn summarize_bulk_result(
                 format!("Đã xóa {deleted} profile."),
             )
         }
+    }
+}
+
+fn filter_profiles(
+    profiles: &[ProfileView],
+    search: &str,
+    engine_filter: EngineFilter,
+    group_filter: &str,
+) -> Vec<ProfileView> {
+    let query = search.trim().to_lowercase();
+    profiles
+        .iter()
+        .filter(|v| {
+            let p = &v.profile;
+            match engine_filter {
+                EngineFilter::All => {}
+                EngineFilter::Camoucat if p.engine != EngineType::Camoucat => return false,
+                EngineFilter::Chromium if p.engine != EngineType::Chromium => return false,
+                _ => {}
+            }
+            if !group_filter.is_empty() && p.group_name != group_filter {
+                return false;
+            }
+            if query.is_empty() {
+                return true;
+            }
+            let proxy_hay = v
+                .proxy_summary
+                .as_ref()
+                .map(|px| {
+                    format!(
+                        "{}:{} {} {}",
+                        px.host,
+                        px.port,
+                        px.country.as_deref().unwrap_or(""),
+                        px.exit_ip.as_deref().unwrap_or("")
+                    )
+                })
+                .unwrap_or_default();
+            let hay = format!(
+                "{} {} {} {} {} {} {} {}",
+                p.name,
+                p.notes,
+                p.id,
+                p.group_name,
+                p.engine,
+                p.os_target,
+                p.tags.join(" "),
+                proxy_hay
+            )
+            .to_lowercase();
+            hay.contains(&query)
+        })
+        .cloned()
+        .collect()
+}
+
+fn visible_selected_profile_ids(
+    filtered: &[ProfileView],
+    selected_ids: &HashSet<String>,
+) -> Vec<String> {
+    filtered
+        .iter()
+        .filter(|v| selected_ids.contains(&v.profile.id))
+        .map(|v| v.profile.id.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Profile;
+
+    fn make_profile_view(id: &str, name: &str, engine: EngineType, group: &str) -> ProfileView {
+        let fp = fingerprint::generate_fingerprint(engine, OsTarget::Windows, None);
+        ProfileView {
+            profile: Profile {
+                id: id.to_string(),
+                name: name.to_string(),
+                engine,
+                os_target: OsTarget::Windows,
+                proxy_id: None,
+                group_name: group.to_string(),
+                tags: Vec::new(),
+                notes: String::new(),
+                fingerprint: fp,
+                core_policy: CorePolicy::Auto,
+                pinned_core_version: None,
+                user_data_rel_path: format!("profiles/{id}"),
+                last_launched_at: None,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            running: false,
+            pid: None,
+            relay_port: None,
+            debug_port: None,
+            debug_enabled: false,
+            effective_core_version: None,
+            proxy_summary: None,
+        }
+    }
+
+    #[test]
+    fn sync_fingerprint_core_version_updates_ua_without_clobbering_hardware() {
+        let mut modal = ProfileEditorModal::new_create(Some("159.0-beta.48"));
+        let orig_screen_w = modal.fingerprint.screen_width;
+        let orig_renderer = modal.fingerprint.webgl_renderer.clone();
+        let orig_cpu = modal.fingerprint.hardware_concurrency;
+        assert_eq!(modal.fingerprint.browser_major_version, 159);
+
+        modal.core_policy = CorePolicy::Pin;
+        modal.pinned_core_version = "148.0".to_string();
+        assert!(modal.sync_fingerprint_core_version(Some("159.0-beta.48")));
+        assert_eq!(modal.fingerprint.browser_major_version, 148);
+        assert!(modal.fingerprint.user_agent.contains("Firefox/148.0"));
+        assert!(modal.fingerprint_json.contains("Firefox/148.0"));
+        assert_eq!(modal.fingerprint.screen_width, orig_screen_w);
+        assert_eq!(modal.fingerprint.webgl_renderer, orig_renderer);
+        assert_eq!(modal.fingerprint.hardware_concurrency, orig_cpu);
+
+        modal.core_policy = CorePolicy::Auto;
+        assert!(modal.sync_fingerprint_core_version(Some("159.0-beta.48")));
+        assert_eq!(modal.fingerprint.browser_major_version, 159);
+        assert!(modal.fingerprint.user_agent.contains("Firefox/159.0"));
+        assert!(modal.fingerprint_json.contains("Firefox/159.0"));
+    }
+
+    #[test]
+    fn visible_selected_profile_ids_excludes_hidden_filtered_rows() {
+        let profiles = vec![
+            make_profile_view("p1", "Ads US", EngineType::Camoucat, "Ads"),
+            make_profile_view("p2", "Farm EU", EngineType::Chromium, "Farm"),
+        ];
+        let mut selected = HashSet::new();
+        selected.insert("p1".to_string());
+        selected.insert("p2".to_string());
+
+        let filtered = filter_profiles(&profiles, "", EngineFilter::Camoucat, "");
+        let visible_selected = visible_selected_profile_ids(&filtered, &selected);
+        assert_eq!(visible_selected, vec!["p1".to_string()]);
     }
 }

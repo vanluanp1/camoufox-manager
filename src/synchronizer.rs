@@ -44,10 +44,17 @@ struct ParticipantInfo {
     ws_endpoint: Option<String>,
 }
 
+/// Internal messages routed to an active synchronizer coordinator task.
+#[derive(Debug, Clone)]
+enum CoordinatorMsg {
+    Action(SyncAction),
+    PruneSlave(String),
+}
+
 /// Per-`AppState` runtime control entry for an active synchronizer session.
 struct SessionRuntimeEntry {
     started_at: String,
-    action_tx: mpsc::UnboundedSender<SyncAction>,
+    msg_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     done_rx: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -58,6 +65,24 @@ fn action_registry() -> &'static StdMutex<HashMap<usize, SessionRuntimeEntry>> {
     REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+/// Per-`AppState` async mutex serializing `start_sync` / `stop_sync` / `on_profile_stopped`
+/// lifecycle transitions so concurrent starts can never overlap or orphan slave workers.
+fn lifecycle_locks() -> &'static StdMutex<HashMap<usize, Arc<AsyncMutex<()>>>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<usize, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn lifecycle_lock_for(state: &AppState) -> Arc<AsyncMutex<()>> {
+    let key = state_session_key(state);
+    if let Ok(mut guard) = lifecycle_locks().lock() {
+        return guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone();
+    }
+    Arc::new(AsyncMutex::new(()))
+}
+
 fn state_session_key(state: &AppState) -> usize {
     Arc::as_ptr(&state.sync_session) as usize
 }
@@ -65,7 +90,7 @@ fn state_session_key(state: &AppState) -> usize {
 fn register_action_sender(
     key: usize,
     started_at: String,
-    action_tx: mpsc::UnboundedSender<SyncAction>,
+    msg_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     done_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     if let Ok(mut guard) = action_registry().lock() {
@@ -73,7 +98,7 @@ fn register_action_sender(
             key,
             SessionRuntimeEntry {
                 started_at,
-                action_tx,
+                msg_tx,
                 done_rx,
             },
         );
@@ -91,19 +116,30 @@ fn unregister_action_sender(key: usize, expected_started_at: &str) {
     }
 }
 
-fn send_registered_action(state: &AppState, action: SyncAction) -> AppResult<()> {
+fn send_registered_msg(state: &AppState, msg: CoordinatorMsg) -> AppResult<()> {
     let key = state_session_key(state);
     let tx_opt = action_registry()
         .lock()
         .ok()
-        .and_then(|guard| guard.get(&key).map(|entry| entry.action_tx.clone()));
+        .and_then(|guard| guard.get(&key).map(|entry| entry.msg_tx.clone()));
     let Some(tx) = tx_opt else {
         return Err(AppError::Conflict(
             "no active action synchronizer session".to_string(),
         ));
     };
-    tx.send(action)
+    tx.send(msg)
         .map_err(|_| AppError::Conflict("synchronizer session is no longer running".to_string()))
+}
+
+fn send_registered_action(state: &AppState, action: SyncAction) -> AppResult<()> {
+    send_registered_msg(state, CoordinatorMsg::Action(action))
+}
+
+struct SlaveWorkerEntry {
+    profile_id: String,
+    tx: mpsc::Sender<SyncAction>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
 }
 
 // ============================================================================
@@ -1445,15 +1481,20 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
         ));
     }
 
+    // Serialize lifecycle transitions per AppState so concurrent start_sync calls
+    // never overlap or orphan earlier slave workers.
+    let lifecycle_lock = lifecycle_lock_for(&state);
+    let _lifecycle_guard = lifecycle_lock.lock().await;
+
     // Validate all participants are currently running AND have opt-in debug_port enabled.
     let (master_info, slave_infos) = validate_participants(&state, &master_id, &slave_ids).await?;
 
     // Stop any previous sync session cleanly before starting a new one.
-    let _ = stop_sync(&state).await;
+    let _ = stop_sync_unlocked(&state).await;
 
     let started_at = now_rfc3339();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SyncCommand>();
-    let (action_tx, mut action_rx) = mpsc::unbounded_channel::<SyncAction>();
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<CoordinatorMsg>();
 
     // Connect slave transports concurrently with bounded timeouts.
     let connect_futs = slave_infos.iter().map(|info| {
@@ -1466,16 +1507,15 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
     let connect_results = futures_util::future::join_all(connect_futs).await;
 
     let mut connected_slaves: Vec<String> = Vec::new();
-    let mut slave_senders: Vec<(String, mpsc::Sender<SyncAction>)> = Vec::new();
-    let mut slave_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut slave_workers: Vec<SlaveWorkerEntry> = Vec::new();
     let mut connect_errors: Vec<String> = Vec::new();
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
     for (participant, conn_res) in connect_results {
         match conn_res {
             Ok(transport) => {
                 let pid = participant.profile_id.clone();
                 connected_slaves.push(pid.clone());
+                let (slave_cancel_tx, slave_cancel_rx) = tokio::sync::watch::channel(false);
                 let (tx, handle) = spawn_slave_worker(
                     pid.clone(),
                     transport,
@@ -1483,10 +1523,14 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
                     req.jitter_max_ms,
                     req.click_jitter_px,
                     state.clone(),
-                    cancel_rx.clone(),
+                    slave_cancel_rx,
                 );
-                slave_senders.push((pid, tx));
-                slave_handles.push(handle);
+                slave_workers.push(SlaveWorkerEntry {
+                    profile_id: pid,
+                    tx,
+                    cancel_tx: slave_cancel_tx,
+                    handle,
+                });
             }
             Err(err) => {
                 tracing::warn!(
@@ -1545,7 +1589,7 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
 
     let (done_tx, done_rx) = tokio::sync::watch::channel(false);
     let registry_key = state_session_key(&state);
-    register_action_sender(registry_key, started_at.clone(), action_tx, done_rx);
+    register_action_sender(registry_key, started_at.clone(), msg_tx, done_rx);
 
     let session_state = state.clone();
     let session_started_at = started_at.clone();
@@ -1561,7 +1605,7 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
                         Some(SyncCommand::Navigate(url)) => {
                             let action = SyncAction::Navigate(url);
                             master.execute_master_action(&action).await;
-                            let sent = fanout_to_slaves(&slave_senders, &action);
+                            let sent = fanout_to_slaves(&slave_workers, &action);
                             if sent > 0 {
                                 increment_events_forwarded(&session_state, 1).await;
                             }
@@ -1571,10 +1615,47 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
                         }
                     }
                 }
-                act = action_rx.recv() => {
-                    match act {
-                        Some(SyncAction::Stop) | None => break,
-                        Some(action) => {
+                msg = msg_rx.recv() => {
+                    match msg {
+                        Some(CoordinatorMsg::Action(SyncAction::Stop)) | None => break,
+                        Some(CoordinatorMsg::PruneSlave(dead_pid)) => {
+                            let mut removed_handles = Vec::new();
+                            let mut idx = 0;
+                            while idx < slave_workers.len() {
+                                if slave_workers[idx].profile_id == dead_pid {
+                                    let worker = slave_workers.swap_remove(idx);
+                                    let _ = worker.cancel_tx.send(true);
+                                    drop(worker.tx);
+                                    removed_handles.push(worker.handle);
+                                } else {
+                                    idx += 1;
+                                }
+                            }
+                            if !removed_handles.is_empty() {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    futures_util::future::join_all(removed_handles),
+                                )
+                                .await;
+                                let remaining_ids: Vec<String> = slave_workers
+                                    .iter()
+                                    .map(|w| w.profile_id.clone())
+                                    .collect();
+                                let mut guard = session_state.sync_session.write().await;
+                                if guard.status.started_at.as_deref()
+                                    == Some(session_started_at.as_str())
+                                {
+                                    guard.status.connected_slaves = remaining_ids;
+                                }
+                            }
+                            if slave_workers.is_empty() {
+                                tracing::info!(
+                                    "last sync slave profile stopped; stopping action synchronizer"
+                                );
+                                break;
+                            }
+                        }
+                        Some(CoordinatorMsg::Action(action)) => {
                             if matches!(
                                 action,
                                 SyncAction::Navigate(_)
@@ -1584,7 +1665,7 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
                             ) {
                                 master.execute_master_action(&action).await;
                             }
-                            let sent = fanout_to_slaves(&slave_senders, &action);
+                            let sent = fanout_to_slaves(&slave_workers, &action);
                             if sent > 0 {
                                 increment_events_forwarded(&session_state, 1).await;
                             }
@@ -1592,13 +1673,25 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
                     }
                 }
                 _ = poll_ticker.tick() => {
-                    // Stop cleanly if the Master profile has exited.
-                    let master_alive = {
+                    // Check Master and Slave liveness atomically under one read lock.
+                    let (master_alive, dead_slave_ids): (bool, Vec<String>) = {
                         let guard = session_state.running_profiles.read().await;
-                        guard
+                        let m_alive = guard
                             .get(&master_info.profile_id)
-                            .is_some_and(|entry| entry.handle.is_alive())
+                            .is_some_and(|entry| entry.handle.is_alive());
+                        let dead: Vec<String> = slave_workers
+                            .iter()
+                            .filter(|w| {
+                                w.tx.is_closed()
+                                    || !guard
+                                        .get(&w.profile_id)
+                                        .is_some_and(|entry| entry.handle.is_alive())
+                            })
+                            .map(|w| w.profile_id.clone())
+                            .collect();
+                        (m_alive, dead)
                     };
+
                     if !master_alive {
                         tracing::info!(
                             master_id = %master_info.profile_id,
@@ -1607,10 +1700,52 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
                         break;
                     }
 
+                    if !dead_slave_ids.is_empty() {
+                        let dead_set: HashSet<&str> =
+                            dead_slave_ids.iter().map(String::as_str).collect();
+                        let mut removed_handles = Vec::new();
+                        let mut idx = 0;
+                        while idx < slave_workers.len() {
+                            if dead_set.contains(slave_workers[idx].profile_id.as_str()) {
+                                let worker = slave_workers.swap_remove(idx);
+                                let _ = worker.cancel_tx.send(true);
+                                drop(worker.tx);
+                                removed_handles.push(worker.handle);
+                            } else {
+                                idx += 1;
+                            }
+                        }
+                        if !removed_handles.is_empty() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                futures_util::future::join_all(removed_handles),
+                            )
+                            .await;
+                        }
+                        let remaining_ids: Vec<String> = slave_workers
+                            .iter()
+                            .map(|w| w.profile_id.clone())
+                            .collect();
+                        {
+                            let mut guard = session_state.sync_session.write().await;
+                            if guard.status.started_at.as_deref()
+                                == Some(session_started_at.as_str())
+                            {
+                                guard.status.connected_slaves = remaining_ids;
+                            }
+                        }
+                        if slave_workers.is_empty() {
+                            tracing::info!(
+                                "all sync slave profiles exited; stopping action synchronizer"
+                            );
+                            break;
+                        }
+                    }
+
                     let master_events = master.poll_events().await;
                     for ev in master_events {
                         let action = SyncAction::Event(ev);
-                        let sent = fanout_to_slaves(&slave_senders, &action);
+                        let sent = fanout_to_slaves(&slave_workers, &action);
                         if sent > 0 {
                             increment_events_forwarded(&session_state, 1).await;
                         }
@@ -1621,11 +1756,15 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
 
         // Signal immediate cancellation so buffered jitter delays are discarded and BiDi `session.end`
         // + WS close complete promptly before awaiting worker teardown.
-        let _ = cancel_tx.send(true);
-        drop(slave_senders);
+        let mut remaining_handles = Vec::with_capacity(slave_workers.len());
+        for worker in slave_workers {
+            let _ = worker.cancel_tx.send(true);
+            drop(worker.tx);
+            remaining_handles.push(worker.handle);
+        }
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
-            futures_util::future::join_all(slave_handles),
+            futures_util::future::join_all(remaining_handles),
         )
         .await;
         master.close().await;
@@ -1656,6 +1795,12 @@ pub async fn start_sync(state: Arc<AppState>, req: SyncStartReq) -> AppResult<Sy
 /// Stop the active Action Synchronizer session if running, awaiting clean transport teardown
 /// (including BiDi `session.end`) before returning its final status.
 pub async fn stop_sync(state: &AppState) -> AppResult<SyncStatus> {
+    let lifecycle_lock = lifecycle_lock_for(state);
+    let _lifecycle_guard = lifecycle_lock.lock().await;
+    stop_sync_unlocked(state).await
+}
+
+async fn stop_sync_unlocked(state: &AppState) -> AppResult<SyncStatus> {
     let cmd_tx = {
         let mut guard = state.sync_session.write().await;
         guard.status.active = false;
@@ -1670,7 +1815,7 @@ pub async fn stop_sync(state: &AppState) -> AppResult<SyncStatus> {
     let done_rx = {
         let mut reg = action_registry().lock().ok();
         reg.as_mut().and_then(|map| map.remove(&key)).map(|entry| {
-            let _ = entry.action_tx.send(SyncAction::Stop);
+            let _ = entry.msg_tx.send(CoordinatorMsg::Action(SyncAction::Stop));
             entry.done_rx
         })
     };
@@ -1684,6 +1829,56 @@ pub async fn stop_sync(state: &AppState) -> AppResult<SyncStatus> {
     guard.status.connected_slaves.clear();
     guard.cmd_tx = None;
     Ok(guard.status.clone())
+}
+
+/// Notify the Action Synchronizer that `profile_id` has been stopped or deleted.
+/// - If `profile_id` is the active Master or the last connected Slave, stops the sync session immediately.
+/// - If `profile_id` is one of multiple connected Slaves, prunes it from the session cleanly.
+pub async fn on_profile_stopped(state: &AppState, profile_id: &str) {
+    let is_relevant = {
+        let guard = state.sync_session.read().await;
+        guard.status.active
+            && (guard.status.master_id.as_deref() == Some(profile_id)
+                || guard
+                    .status
+                    .connected_slaves
+                    .iter()
+                    .any(|s| s == profile_id)
+                || guard.status.slave_ids.iter().any(|s| s == profile_id))
+    };
+    if !is_relevant {
+        return;
+    }
+
+    let lifecycle_lock = lifecycle_lock_for(state);
+    let _lifecycle_guard = lifecycle_lock.lock().await;
+
+    let should_stop_all = {
+        let mut guard = state.sync_session.write().await;
+        if !guard.status.active {
+            return;
+        }
+        if guard.status.master_id.as_deref() == Some(profile_id) {
+            true
+        } else {
+            guard.status.connected_slaves.retain(|s| s != profile_id);
+            guard.status.connected_slaves.is_empty()
+        }
+    };
+
+    if should_stop_all {
+        tracing::info!(
+            profile_id = %profile_id,
+            "synced master or last connected slave stopped; stopping action synchronizer"
+        );
+        let _ = stop_sync_unlocked(state).await;
+    } else {
+        tracing::info!(
+            profile_id = %profile_id,
+            "pruning stopped slave profile from active action synchronizer"
+        );
+        let _ = send_registered_msg(state, CoordinatorMsg::PruneSlave(profile_id.to_string()));
+    }
 }
 
 /// Return a snapshot of the current Action Synchronizer status.
@@ -1855,13 +2050,13 @@ fn spawn_slave_worker(
     (tx, handle)
 }
 
-fn fanout_to_slaves(slaves: &[(String, mpsc::Sender<SyncAction>)], action: &SyncAction) -> usize {
+fn fanout_to_slaves(slaves: &[SlaveWorkerEntry], action: &SyncAction) -> usize {
     let mut delivered = 0usize;
-    for (pid, tx) in slaves {
-        if tx.try_send(action.clone()).is_ok() {
+    for worker in slaves {
+        if worker.tx.try_send(action.clone()).is_ok() {
             delivered += 1;
         } else {
-            tracing::warn!(profile_id = %pid, "slave sync queue full or closed; dropping action");
+            tracing::warn!(profile_id = %worker.profile_id, "slave sync queue full or closed; dropping action");
         }
     }
     delivered
@@ -2546,5 +2741,107 @@ mod tests {
         .expect("restart sync after cancelled backlog");
         assert!(restarted.active);
         let _ = stop_sync(&state).await;
+    }
+
+    #[tokio::test]
+    async fn slave_stop_and_exit_prune_or_auto_stop_sync_and_concurrent_starts_serialize() {
+        let (_tmp, state) = init_test_state();
+        let (master_port, _) = spawn_strict_single_session_bidi_server().await;
+        let (slave1_port, _) = spawn_strict_single_session_bidi_server().await;
+        let (slave2_port, _) = spawn_strict_single_session_bidi_server().await;
+
+        let make_entry = |id: &str, port: u16, pid: u32| RunningProfileEntry {
+            profile_id: id.to_string(),
+            profile_name: id.to_string(),
+            engine: EngineType::Camoucat,
+            core_version: "159.0".to_string(),
+            window_class: format!("camou-prof-{id}"),
+            debug_port: Some(port),
+            ws_endpoint: None,
+            relay_port: None,
+            started_at: now_rfc3339(),
+            handle: Arc::new(DummyAliveProcess(pid)),
+        };
+
+        {
+            let mut running = state.running_profiles.write().await;
+            running.insert(
+                "m-live".to_string(),
+                make_entry("m-live", master_port, 4001),
+            );
+            running.insert("s-1".to_string(), make_entry("s-1", slave1_port, 4002));
+            running.insert("s-2".to_string(), make_entry("s-2", slave2_port, 4003));
+        }
+
+        // 1. Concurrent start_sync calls must serialize cleanly without BiDi session collision.
+        let req_a = SyncStartReq {
+            master_id: "m-live".to_string(),
+            slave_ids: vec!["s-1".to_string(), "s-2".to_string()],
+            jitter_min_ms: 0,
+            jitter_max_ms: 0,
+            click_jitter_px: 0,
+        };
+        let req_b = req_a.clone();
+        let (res_a, res_b) = tokio::join!(
+            start_sync(state.clone(), req_a),
+            start_sync(state.clone(), req_b)
+        );
+        assert!(
+            res_a.is_ok(),
+            "first concurrent start_sync failed: {res_a:?}"
+        );
+        assert!(
+            res_b.is_ok(),
+            "second concurrent start_sync failed: {res_b:?}"
+        );
+        let st = get_sync_status(&state).await;
+        assert!(st.active);
+        assert_eq!(st.connected_slaves.len(), 2);
+
+        // 2. Stopping 1 of 2 slaves prunes it immediately while keeping sync active on the survivor.
+        state.running_profiles.write().await.remove("s-1");
+        on_profile_stopped(&state, "s-1").await;
+        let st_after_one = get_sync_status(&state).await;
+        assert!(st_after_one.active);
+        assert_eq!(st_after_one.connected_slaves, vec!["s-2"]);
+
+        // 3. Removing the last remaining slave without calling on_profile_stopped is ALSO caught
+        //    automatically by poll_ticker, auto-stopping the session.
+        state.running_profiles.write().await.remove("s-2");
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let st_after_exit = get_sync_status(&state).await;
+        assert!(
+            !st_after_exit.active && st_after_exit.connected_slaves.is_empty(),
+            "expected sync to auto-stop after last slave exited, got: {st_after_exit:?}"
+        );
+
+        // 4. Stopping the sole slave via on_profile_stopped stops sync synchronously & immediately.
+        state
+            .running_profiles
+            .write()
+            .await
+            .insert("s-1".to_string(), make_entry("s-1", slave1_port, 4004));
+        let started_single = start_sync(
+            state.clone(),
+            SyncStartReq {
+                master_id: "m-live".to_string(),
+                slave_ids: vec!["s-1".to_string()],
+                jitter_min_ms: 0,
+                jitter_max_ms: 0,
+                click_jitter_px: 0,
+            },
+        )
+        .await
+        .expect("start single-slave sync");
+        assert!(started_single.active);
+
+        state.running_profiles.write().await.remove("s-1");
+        on_profile_stopped(&state, "s-1").await;
+        let st_final = get_sync_status(&state).await;
+        assert!(!st_final.active);
+        assert!(st_final.connected_slaves.is_empty());
+        assert!(broadcast_navigate(&state, "https://example.com")
+            .await
+            .is_err());
     }
 }

@@ -93,7 +93,8 @@ impl CamoufoxApp {
 
         ui.add_space(10.0);
 
-        // Toolbar: Search, Status Filter, Check Selected / Check All
+        // Toolbar: Search, Status Filter, Visible-Scoped Check Selected / Check All
+        let mut filtered: Vec<ProxyPublic> = Vec::new();
         theme::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
@@ -135,9 +136,17 @@ impl CamoufoxApp {
                         );
                     });
 
+                filtered = filter_proxies(
+                    &self.proxies,
+                    &self.proxies_ui.search,
+                    self.proxies_ui.status_filter,
+                );
+                let visible_selected_ids =
+                    visible_selected_proxy_ids(&filtered, &self.proxies_ui.selected_ids);
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let checking = self.checking_proxies;
-                    let selected_count = self.proxies_ui.selected_ids.len();
+                    let selected_count = visible_selected_ids.len();
 
                     ui.add_enabled_ui(!checking && !self.proxies.is_empty(), |ui| {
                         let check_all_label = if checking {
@@ -153,9 +162,7 @@ impl CamoufoxApp {
                     ui.add_enabled_ui(!checking && selected_count > 0, |ui| {
                         let lbl = format!("Check đã chọn ({selected_count})");
                         if theme::secondary_button(ui, &lbl).clicked() {
-                            let ids: Vec<String> =
-                                self.proxies_ui.selected_ids.iter().cloned().collect();
-                            self.spawn_check_proxies(ctx, ids);
+                            self.spawn_check_proxies(ctx, visible_selected_ids);
                         }
                     });
                 });
@@ -163,40 +170,6 @@ impl CamoufoxApp {
         });
 
         ui.add_space(10.0);
-
-        // Filtered proxy list
-        let query = self.proxies_ui.search.trim().to_lowercase();
-        let filtered: Vec<ProxyPublic> = self
-            .proxies
-            .iter()
-            .filter(|px| {
-                match self.proxies_ui.status_filter {
-                    ProxyStatusFilter::All => {}
-                    ProxyStatusFilter::Live if px.status != ProxyStatus::Live => return false,
-                    ProxyStatusFilter::Dead if px.status != ProxyStatus::Dead => return false,
-                    ProxyStatusFilter::Unchecked if px.status != ProxyStatus::Unchecked => {
-                        return false;
-                    }
-                    _ => {}
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                let hay = format!(
-                    "{} {}:{} {} {} {} {}",
-                    px.protocol,
-                    px.host,
-                    px.port,
-                    px.exit_ip.as_deref().unwrap_or(""),
-                    px.country.as_deref().unwrap_or(""),
-                    px.city.as_deref().unwrap_or(""),
-                    px.timezone.as_deref().unwrap_or(""),
-                )
-                .to_lowercase();
-                hay.contains(&query)
-            })
-            .cloned()
-            .collect();
 
         // Proxies Table Card
         theme::card(ui, |ui| {
@@ -570,9 +543,59 @@ fn summarize_add_proxies_result(val: &serde_json::Value) -> (theme::ToastKind, S
     }
 }
 
+fn filter_proxies(
+    proxies: &[ProxyPublic],
+    search: &str,
+    status_filter: ProxyStatusFilter,
+) -> Vec<ProxyPublic> {
+    let query = search.trim().to_lowercase();
+    proxies
+        .iter()
+        .filter(|px| {
+            match status_filter {
+                ProxyStatusFilter::All => {}
+                ProxyStatusFilter::Live if px.status != ProxyStatus::Live => return false,
+                ProxyStatusFilter::Dead if px.status != ProxyStatus::Dead => return false,
+                ProxyStatusFilter::Unchecked if px.status != ProxyStatus::Unchecked => {
+                    return false;
+                }
+                _ => {}
+            }
+            if query.is_empty() {
+                return true;
+            }
+            let hay = format!(
+                "{} {}:{} {} {} {} {}",
+                px.protocol,
+                px.host,
+                px.port,
+                px.exit_ip.as_deref().unwrap_or(""),
+                px.country.as_deref().unwrap_or(""),
+                px.city.as_deref().unwrap_or(""),
+                px.timezone.as_deref().unwrap_or(""),
+            )
+            .to_lowercase();
+            hay.contains(&query)
+        })
+        .cloned()
+        .collect()
+}
+
+fn visible_selected_proxy_ids(
+    filtered: &[ProxyPublic],
+    selected_ids: &HashSet<String>,
+) -> Vec<String> {
+    filtered
+        .iter()
+        .filter(|px| selected_ids.contains(&px.id))
+        .map(|px| px.id.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::ProxyProtocol;
     use serde_json::json;
 
     #[test]
@@ -594,5 +617,60 @@ mod tests {
         assert!(partial.1.contains("2 dòng lỗi"));
         assert!(partial.1.contains("line 2: proxy missing :port"));
         assert!(!partial.2, "partial errors must preserve textarea");
+    }
+
+    #[test]
+    fn visible_selected_proxy_ids_excludes_filtered_out_rows() {
+        let proxies = vec![
+            ProxyPublic {
+                id: "px-live".to_string(),
+                name: "Live US".to_string(),
+                protocol: ProxyProtocol::Http,
+                host: "1.1.1.1".to_string(),
+                port: 8080,
+                username: None,
+                has_auth: false,
+                status: ProxyStatus::Live,
+                exit_ip: None,
+                country: Some("US".to_string()),
+                region: None,
+                city: None,
+                timezone: None,
+                latitude: None,
+                longitude: None,
+                latency_ms: Some(40),
+                last_checked_at: None,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            ProxyPublic {
+                id: "px-dead".to_string(),
+                name: "Dead DE".to_string(),
+                protocol: ProxyProtocol::Socks5,
+                host: "2.2.2.2".to_string(),
+                port: 1080,
+                username: None,
+                has_auth: false,
+                status: ProxyStatus::Dead,
+                exit_ip: None,
+                country: Some("DE".to_string()),
+                region: None,
+                city: None,
+                timezone: None,
+                latitude: None,
+                longitude: None,
+                latency_ms: None,
+                last_checked_at: None,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+        ];
+        let mut selected = HashSet::new();
+        selected.insert("px-live".to_string());
+        selected.insert("px-dead".to_string());
+
+        let filtered = filter_proxies(&proxies, "", ProxyStatusFilter::Live);
+        let visible = visible_selected_proxy_ids(&filtered, &selected);
+        assert_eq!(visible, vec!["px-live".to_string()]);
     }
 }

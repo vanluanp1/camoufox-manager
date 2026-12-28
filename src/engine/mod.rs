@@ -86,6 +86,8 @@ pub fn validate_extra_args(extra_args: &[String], debug_enabled: bool) -> AppRes
         "--proxy-auto-detect",
         "--host-resolver-rules",
         "--force-webrtc-ip-handling-policy",
+        "--webrtc-ip-handling-policy",
+        "--disable-non-proxied-udp",
     ];
     const DEBUG_BLOCKED: &[&str] = &[
         "--remote-debugging-port",

@@ -407,20 +407,20 @@ impl FingerprintConfig {
             (EngineType::Chromium, OsTarget::Windows) => (
                 "Win32",
                 None,
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-                136,
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+                150,
             ),
             (EngineType::Chromium, OsTarget::Macos) => (
                 "MacIntel",
                 None,
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-                136,
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+                150,
             ),
             (EngineType::Chromium, OsTarget::Linux) => (
                 "Linux x86_64",
                 None,
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-                136,
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+                150,
             ),
         };
 
@@ -444,7 +444,7 @@ impl FingerprintConfig {
                 hardware_concurrency: 8,
                 timezone: "America/New_York".to_string(),
                 lang: "en-US".to_string(),
-                accept_lang: "en-US,en;q=0.9".to_string(),
+                accept_lang: "en-US,en".to_string(),
                 extra_args: Vec::new(),
             })
         } else {

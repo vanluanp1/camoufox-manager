@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/vanluanp1/camoufox-manager/releases/latest">
-    <img alt="Release: v0.1.2" src="https://img.shields.io/badge/Release-v0.1.2-0ea5e9" />
+    <img alt="Release: v0.1.3" src="https://img.shields.io/badge/Release-v0.1.3-0ea5e9" />
   </a>
   <a href="https://github.com/vanluanp1/camoufox-manager/actions/workflows/release.yml">
     <img alt="CI & Release" src="https://github.com/vanluanp1/camoufox-manager/actions/workflows/release.yml/badge.svg" />
@@ -94,7 +94,7 @@
 | Area | Technical Implementation |
 | :--- | :--- |
 | **Single-Binary Desktop + Server** | Native `eframe 0.31` / `egui 0.31` GUI on the main OS thread + background Tokio/Axum HTTP server (`127.0.0.1:8765`, automatic fallback `8766..8785` / `:0` in GUI mode; strict bind in `--headless`). Wayland Mesa EGL `vsync: false` avoids KDE `(Not Responding)` deadlocks ([ADR-0004](docs/adr/0004-native-gui-and-wayland-vsync.md)). |
-| **Dual-Engine Orchestration** | **Camoucat (Firefox):** Compact JSON chunked strictly at `<= 2048` bytes on UTF-8 char boundaries (`CAMOU_CONFIG_1..N`, `CAMOU_PREFS_1..N`) with strict `string \| bool \| i32` validation preventing Gecko `eForceQuit`.<br/>**`fingerprint-chromium` (Chrome):** Native C++ `--fingerprint*` switches, `--host-resolver-rules`, and WebRTC UDP isolation. |
+| **Dual-Engine Orchestration** | **Camoucat (Firefox):** Compact JSON chunked strictly at `<= 2048` bytes on UTF-8 char boundaries (`CAMOU_CONFIG_1..N`, `CAMOU_PREFS_1..N`) with strict `string \| bool \| i32` validation, per-profile Linux `FONTCONFIG_FILE` OS font isolation, startup `intl.locale.requested` prefs, clamped `-width`/`-height`, and `webrtc:ipv4`/`ipv6` sync.<br/>**`fingerprint-chromium` (Chrome):** Native C++ `--fingerprint*` & `--fingerprint-memory` switches, plain BCP-47 `--accept-lang` (no `;q=...`), dual WebRTC switches (`--webrtc-ip-handling-policy` & `--force-webrtc-ip-handling-policy`), `--host-resolver-rules`, clamped `--window-size`, and Linux `LANG`/`LC_ALL` ICU sync. |
 | **Built-In Local Proxy Relay** | Spawns one loopback `127.0.0.1:0` relay per running profile (`src/proxy_relay.rs`). Auto-detects HTTP `CONNECT`, plain HTTP, and SOCKS5; injects upstream auth in memory; supports **live upstream hot-swap** without restarting browsers ([ADR-0001](docs/adr/0001-local-proxy-relay.md)). |
 | **Process & Window Control** | **Windows:** Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), graceful `WM_CLOSE` pass before job termination, `EnumWindows`/`SetWindowPos` grid tiling with tool/helper-window filtering.<br/>**Linux:** Dedicated process groups (`SIGTERM` → `SIGKILL`) and `--class`/`app_id` tiling via `hyprctl`, `kdotool`, `swaymsg`, and `wmctrl`/`xdotool`. |
 | **Opt-In Action Synchronizer** | Standard launches never open debugging ports ([ADR-0002](docs/adr/0002-opt-in-debug-port.md)). Opt-in Master → Slaves replay uses minimal CDP (**never calling `Runtime.enable`**) on Chromium and W3C **WebDriver BiDi** (with clean `session.end` teardown) on Camoucat, applying randomized per-slave delay (`50–300 ms`) and pointer offset (`±2–4 px`) jitter. |
@@ -456,13 +456,13 @@ cargo test
 ```
 
 * **Zero compiler / Clippy warnings** across all targets (`lib`, `bin`, `tests`).
-* **110 offline unit & integration tests on Linux** (`109` lib + `1` bin; cross-platform Windows CI verified) covering:
+* **139 offline unit & integration tests on Linux** (`138` lib + `1` bin; cross-platform Windows CI verified) covering:
   * SQLite migrations (`PRAGMA user_version`), foreign keys, `VACUUM INTO` hot snapshots, and atomic `Database::apply_full_restore_tx` rollback on mid-restore FK failure.
-  * Local Proxy Relay HTTP CONNECT, HTTPS upstream TLS (`rustls` + `webpki-roots`), SOCKS5 RFC 1929 auth, live upstream hot-swap, and special-character / bracketed IPv6 (`[::1]:8081:u:p@ss`) proxy parsing over mock loopback TCP servers.
-  * Strict `validate_profile_fingerprint` (engine/OS coherence), `CAMOU_PREFS_*` `i32` bounds, UTF-8 boundary chunking (`<= 2048` bytes), Smart UA Sync, and CLI flag-injection guards (both launch-time and persisted Chromium `extra_args`).
-  * Argon2id + AES-256-GCM `.cfbak` roundtrip, AAD tamper detection, Zip Slip & chained-symlink tar traversal rejection, strict Full Restore profile path containment, cache pruning, and host-core preservation.
-  * Core installer concurrency lock (`409 Conflict`), HTTP `416` stale `.download` recovery, Stealth CDP (`Runtime.enable` block) & W3C WebDriver BiDi (`session.end` restart + immediate backlog cancellation) sync transports.
-  * Win32 Job Objects, race-safe exit watcher + diagnostics dead-relay cleanup, Camoucat Wayland `--name` + `MOZ_APP_REMOTINGNAME`, KDE KWin `MaximizeArea` grid projection, Win32 window candidate ranking & monitor enumeration, expanded IPv6 loopback Host/Origin + JSON-RPC `-32700`/`-32600` validation, Windows verbatim path normalization, and embedded Noto Sans TTF `cmap` glyph coverage across all `src/gui/*.rs`.
+  * Local Proxy Relay HTTP CONNECT, HTTPS upstream TLS (`rustls` + `webpki-roots`), SOCKS5 RFC 1929 auth, live upstream hot-swap, `MAX_ACTIVE_CONNECTIONS=256`, pre-tunnel `tokio::select!` shutdown cancellation, anti-slowloris `timeout_at` deadlines, and special-character / bracketed IPv6 (`[::1]:8081:u:p@ss`) proxy parsing over mock loopback TCP servers.
+  * Strict `validate_profile_fingerprint` (engine/OS coherence + `GeoLocation`/screen/`DPR`/`CPU`/`color_depth` bounds), `CAMOU_PREFS_*` `i32` bounds, UTF-8 boundary chunking (`<= 2048` bytes), per-profile Linux `FONTCONFIG_FILE`, plain Chromium `--accept-lang`, dual WebRTC switches, launch-time & core-activation **Smart UA Sync** (`DEFAULT_CHROMIUM_MAJOR = 150`, `MACOS_HW_CONCURRENCY_POOL >= 8`), partial GeoIP/`webrtc:ipv4`/`ipv6` sync & cleanup, and CLI flag-injection guards (both launch-time and persisted Chromium `extra_args`).
+  * Argon2id + AES-256-GCM `.cfbak` roundtrip, AAD tamper detection, Zip Slip & chained-symlink tar traversal rejection, Merge `validate_safe_profile_id` + 5-field proxy matching, decompression zip-bomb caps (`16 MiB` metadata, `100k` entries, `4 GiB` extracted), strict Full Restore profile path containment, cache pruning, and host-core preservation.
+  * Core installer concurrency lock (`409 Conflict`), `60s` streaming chunk read timeout, `.tmp`/corrupt `.download` cleanup, bounded `core_tasks` (64), deterministic semver discovery, HTTP `416` stale `.download` recovery, Stealth CDP (`Runtime.enable` block) & W3C WebDriver BiDi (`session.end` restart, immediate backlog cancellation, serialized lifecycle, live slave pruning & auto-stop via `on_profile_stopped`) sync transports.
+  * Win32 Job Objects, race-safe exit watcher + diagnostics dead-relay cleanup, Camoucat Wayland `--name` + `MOZ_APP_REMOTINGNAME`, KDE KWin `MaximizeArea` grid projection, Win32 window candidate ranking & monitor enumeration, expanded IPv6 loopback Host/Origin + MCP `MAX_MCP_BATCH_SIZE=64` & JSON-RPC `-32700`/`-32600` validation, Windows verbatim path normalization, GUI ghost-selection pruning / visible-filtered bulk scoping / `bulk_busy` guards, and embedded Noto Sans TTF `cmap` glyph coverage across all `src/gui/*.rs`.
 * **Tagged Release Automation:** Pushing a `v*` tag builds and publishes `camoufox-manager-linux-x86_64` and `camoufox-manager-windows-x86_64.exe` with verified PE version metadata and SHA-256 checksums.
 
 ---

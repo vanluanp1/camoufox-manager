@@ -307,24 +307,21 @@ pub mod service {
     }
 
     fn apply_proxy_geo_if_available(fp: &mut crate::models::FingerprintConfig, proxy: &Proxy) {
-        if let (Some(lat), Some(lon)) = (proxy.latitude, proxy.longitude) {
-            let geo = GeoLocation {
+        let geo = match (proxy.latitude, proxy.longitude) {
+            (Some(lat), Some(lon)) => Some(GeoLocation {
                 latitude: lat,
                 longitude: lon,
                 accuracy: 25.0,
-            };
-            fingerprint::apply_geoip_to_fingerprint(
-                fp,
-                &geo,
-                proxy.country.as_deref(),
-                proxy.timezone.as_deref(),
-            );
-        } else if let Some(tz) = proxy.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
-            fp.timezone = tz.to_string();
-            if let Some(chrom) = fp.chromium.as_mut() {
-                chrom.timezone = tz.to_string();
-            }
-        }
+            }),
+            _ => None,
+        };
+        fingerprint::apply_proxy_geo_to_fingerprint(
+            fp,
+            geo.as_ref(),
+            proxy.country.as_deref(),
+            proxy.timezone.as_deref(),
+            proxy.exit_ip.as_deref(),
+        );
     }
 
     pub async fn list_profile_views(
@@ -494,6 +491,7 @@ pub mod service {
         }
 
         let mut attached_proxy_for_geo: Option<Proxy> = None;
+        let mut proxy_unassigned = false;
         if let Some(proxy_opt) = req.proxy_id {
             let normalized = proxy_opt
                 .map(|s| s.trim().to_string())
@@ -504,6 +502,8 @@ pub mod service {
                     .get_proxy(pid)?
                     .ok_or_else(|| AppError::NotFound(format!("proxy {pid}")))?;
                 attached_proxy_for_geo = Some(proxy);
+            } else {
+                proxy_unassigned = true;
             }
             profile.proxy_id = normalized;
         }
@@ -512,6 +512,8 @@ pub mod service {
             validate_profile_fingerprint(&fp, profile.engine, profile.os_target)?;
             if let Some(proxy) = &attached_proxy_for_geo {
                 apply_proxy_geo_if_available(&mut fp, proxy);
+            } else if proxy_unassigned {
+                fingerprint::clear_proxy_network_fp(&mut fp);
             }
             profile.fingerprint = fp;
         } else if profile.os_target != old_os {
@@ -539,6 +541,8 @@ pub mod service {
             profile.fingerprint.os = profile.os_target;
             if let Some(proxy) = &attached_proxy_for_geo {
                 apply_proxy_geo_if_available(&mut profile.fingerprint, proxy);
+            } else if proxy_unassigned {
+                fingerprint::clear_proxy_network_fp(&mut profile.fingerprint);
             }
         }
 
@@ -781,6 +785,57 @@ pub mod service {
             )));
         }
 
+        if fp.screen_width == 0
+            || fp.screen_height == 0
+            || fp.avail_width == 0
+            || fp.avail_height == 0
+        {
+            return Err(AppError::BadRequest(
+                "fingerprint screen and avail dimensions must be greater than 0".to_string(),
+            ));
+        }
+        if fp.avail_width > fp.screen_width || fp.avail_height > fp.screen_height {
+            return Err(AppError::BadRequest(
+                "fingerprint avail_width/avail_height must not exceed screen_width/screen_height"
+                    .to_string(),
+            ));
+        }
+        if !fp.device_pixel_ratio.is_finite() || !(0.5..=8.0).contains(&fp.device_pixel_ratio) {
+            return Err(AppError::BadRequest(
+                "fingerprint device_pixel_ratio must be finite and within 0.5..=8.0".to_string(),
+            ));
+        }
+        if !(1..=256).contains(&fp.hardware_concurrency) {
+            return Err(AppError::BadRequest(
+                "fingerprint hardware_concurrency must be within 1..=256".to_string(),
+            ));
+        }
+        if fp.color_depth == 0 {
+            return Err(AppError::BadRequest(
+                "fingerprint color_depth must be greater than 0".to_string(),
+            ));
+        }
+        if let Some(geo) = &fp.geolocation {
+            if !geo.latitude.is_finite() || !(-90.0..=90.0).contains(&geo.latitude) {
+                return Err(AppError::BadRequest(
+                    "fingerprint geolocation.latitude must be finite and within -90.0..=90.0"
+                        .to_string(),
+                ));
+            }
+            if !geo.longitude.is_finite() || !(-180.0..=180.0).contains(&geo.longitude) {
+                return Err(AppError::BadRequest(
+                    "fingerprint geolocation.longitude must be finite and within -180.0..=180.0"
+                        .to_string(),
+                ));
+            }
+            if !geo.accuracy.is_finite() || geo.accuracy <= 0.0 {
+                return Err(AppError::BadRequest(
+                    "fingerprint geolocation.accuracy must be finite and greater than 0"
+                        .to_string(),
+                ));
+            }
+        }
+
         match engine {
             EngineType::Camoucat => {
                 if fp.camoucat.is_none() || fp.chromium.is_some() {
@@ -922,7 +977,7 @@ pub mod service {
         profile_id: &str,
         req: LaunchProfileReq,
     ) -> AppResult<LaunchResult> {
-        let profile = state.db.get_profile_required(profile_id)?;
+        let mut profile = state.db.get_profile_required(profile_id)?;
 
         // Validate caller-supplied launch inputs before acquiring resources.
         let safe_start_url = validate_launch_start_url(req.start_url.as_deref())?;
@@ -949,6 +1004,28 @@ pub mod service {
 
         let (core_version, core_dir, _binary_path) =
             core_manager::resolve_core_for_profile(&state, &profile)?;
+
+        // Always align browser version tokens (User-Agent, Sec-CH-UA / --fingerprint-brand-version)
+        // with the exact resolved binary core version at launch while preserving hardware, seed,
+        // screen, GPU, locale, and timezone.
+        if fingerprint::smart_ua_sync(&mut profile.fingerprint, profile.engine, &core_version) {
+            profile.updated_at = now_rfc3339();
+            if let Err(err) = state.db.update_profile(&profile) {
+                tracing::warn!(
+                    profile_id = %profile.id,
+                    core_version = %core_version,
+                    error = %err,
+                    "failed to persist launch-time UA sync for profile"
+                );
+            } else {
+                tracing::debug!(
+                    profile_id = %profile.id,
+                    engine = %profile.engine,
+                    core_version = %core_version,
+                    "synced profile UA and brand version to resolved core before launch"
+                );
+            }
+        }
 
         let user_data_dir = state.paths.resolve_rel(&profile.user_data_rel_path)?;
         fs::create_dir_all(&user_data_dir)?;
@@ -1063,6 +1140,9 @@ pub mod service {
     }
 
     pub async fn stop_profile(state: &AppState, profile_id: &str) -> AppResult<bool> {
+        // Notify Action Synchronizer first so active BiDi/CDP sessions end cleanly (or prune
+        // this slave) before terminating the browser process.
+        synchronizer::on_profile_stopped(state, profile_id).await;
         process::stop_profile_process(state, profile_id).await
     }
 
@@ -1107,12 +1187,33 @@ pub mod service {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if let Some(pid) = proxy_id {
-                    if state.db.get_proxy(pid)?.is_none() {
-                        return Err(AppError::NotFound(format!("proxy {pid}")));
+                let target_proxy = match proxy_id {
+                    Some(pid) => Some(
+                        state
+                            .db
+                            .get_proxy(pid)?
+                            .ok_or_else(|| AppError::NotFound(format!("proxy {pid}")))?,
+                    ),
+                    None => None,
+                };
+                let updated = state.db.bulk_assign_proxy(&req.ids, proxy_id)?;
+                {
+                    let running = state.running_profiles.read().await;
+                    for id in &req.ids {
+                        if running.contains_key(id) {
+                            continue;
+                        }
+                        if let Ok(Some(mut profile)) = state.db.get_profile(id) {
+                            if let Some(proxy) = &target_proxy {
+                                apply_proxy_geo_if_available(&mut profile.fingerprint, proxy);
+                            } else {
+                                fingerprint::clear_proxy_network_fp(&mut profile.fingerprint);
+                            }
+                            profile.updated_at = now_rfc3339();
+                            let _ = state.db.update_profile(&profile);
+                        }
                     }
                 }
-                let updated = state.db.bulk_assign_proxy(&req.ids, proxy_id)?;
                 for id in &req.ids {
                     let _ = hotswap_profile_relay(&state, id, proxy_id).await;
                 }
@@ -1238,7 +1339,11 @@ pub mod service {
             updated_ids.push(id.clone());
             if update.status == ProxyStatus::Live {
                 if let Ok(Some(reloaded)) = state.db.get_proxy(&id) {
-                    if reloaded.latitude.is_some() || reloaded.timezone.is_some() {
+                    if reloaded.latitude.is_some()
+                        || reloaded.timezone.is_some()
+                        || reloaded.country.is_some()
+                        || reloaded.exit_ip.is_some()
+                    {
                         live_geo_by_proxy.insert(id, reloaded);
                     }
                 }
@@ -1666,5 +1771,527 @@ mod tests {
             updated.profile.fingerprint.os,
             crate::models::OsTarget::Windows
         );
+    }
+
+    #[test]
+    fn validate_profile_fingerprint_rejects_invalid_geo_screen_dpr_cpu_and_color_depth() {
+        let valid = fingerprint::generate_fingerprint(
+            EngineType::Camoucat,
+            crate::models::OsTarget::Windows,
+            None,
+        );
+        service::validate_profile_fingerprint(
+            &valid,
+            EngineType::Camoucat,
+            crate::models::OsTarget::Windows,
+        )
+        .expect("baseline generated fp must be valid");
+
+        // Out-of-range and non-finite GeoLocation
+        for bad_geo in [
+            crate::models::GeoLocation {
+                latitude: 999.0,
+                longitude: 0.0,
+                accuracy: 25.0,
+            },
+            crate::models::GeoLocation {
+                latitude: 0.0,
+                longitude: -500.0,
+                accuracy: 25.0,
+            },
+            crate::models::GeoLocation {
+                latitude: 40.7,
+                longitude: -74.0,
+                accuracy: -10.0,
+            },
+            crate::models::GeoLocation {
+                latitude: 40.7,
+                longitude: -74.0,
+                accuracy: 0.0,
+            },
+            crate::models::GeoLocation {
+                latitude: f64::NAN,
+                longitude: 0.0,
+                accuracy: 10.0,
+            },
+            crate::models::GeoLocation {
+                latitude: 10.0,
+                longitude: f64::INFINITY,
+                accuracy: 10.0,
+            },
+        ] {
+            let mut fp = valid.clone();
+            fp.geolocation = Some(bad_geo);
+            assert!(service::validate_profile_fingerprint(
+                &fp,
+                EngineType::Camoucat,
+                crate::models::OsTarget::Windows
+            )
+            .is_err());
+        }
+
+        // Valid GeoLocation succeeds
+        let mut ok_geo = valid.clone();
+        ok_geo.geolocation = Some(crate::models::GeoLocation {
+            latitude: 35.6762,
+            longitude: 139.6503,
+            accuracy: 25.0,
+        });
+        service::validate_profile_fingerprint(
+            &ok_geo,
+            EngineType::Camoucat,
+            crate::models::OsTarget::Windows,
+        )
+        .expect("valid geo");
+
+        // Zero screen dimensions & avail > screen
+        let mut zero_screen = valid.clone();
+        zero_screen.screen_width = 0;
+        assert!(service::validate_profile_fingerprint(
+            &zero_screen,
+            EngineType::Camoucat,
+            crate::models::OsTarget::Windows
+        )
+        .is_err());
+
+        let mut bad_avail = valid.clone();
+        bad_avail.avail_width = bad_avail.screen_width + 1;
+        assert!(service::validate_profile_fingerprint(
+            &bad_avail,
+            EngineType::Camoucat,
+            crate::models::OsTarget::Windows
+        )
+        .is_err());
+
+        // Invalid DPR
+        for bad_dpr in [-2.0, 0.0, 0.25, 9.0, f64::NAN, f64::INFINITY] {
+            let mut fp = valid.clone();
+            fp.device_pixel_ratio = bad_dpr;
+            assert!(service::validate_profile_fingerprint(
+                &fp,
+                EngineType::Camoucat,
+                crate::models::OsTarget::Windows
+            )
+            .is_err());
+        }
+
+        // Invalid hardware_concurrency & color_depth
+        for bad_hw in [0, 257] {
+            let mut fp = valid.clone();
+            fp.hardware_concurrency = bad_hw;
+            assert!(service::validate_profile_fingerprint(
+                &fp,
+                EngineType::Camoucat,
+                crate::models::OsTarget::Windows
+            )
+            .is_err());
+        }
+
+        let mut bad_depth = valid.clone();
+        bad_depth.color_depth = 0;
+        assert!(service::validate_profile_fingerprint(
+            &bad_depth,
+            EngineType::Camoucat,
+            crate::models::OsTarget::Windows
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn proxy_geo_and_exit_ip_sync_across_create_update_bulk_and_clear() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = crate::config::AppPaths::from_root(tmp.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let db = crate::db::Database::open_in_memory().expect("db");
+        let state = std::sync::Arc::new(crate::config::AppState::from_parts(
+            paths,
+            db,
+            "tok".to_string(),
+        ));
+
+        let now = crate::models::now_rfc3339();
+        let proxy = crate::models::Proxy {
+            id: "px-de-partial".to_string(),
+            name: "DE Partial".to_string(),
+            protocol: crate::models::ProxyProtocol::Socks5,
+            host: "198.51.100.5".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            status: crate::models::ProxyStatus::Live,
+            exit_ip: Some("203.0.113.42".to_string()),
+            country: Some("DE".to_string()),
+            region: None,
+            city: None,
+            timezone: Some("Europe/Berlin".to_string()),
+            latitude: None,
+            longitude: None,
+            latency_ms: Some(45),
+            last_checked_at: Some(now.clone()),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        state.db.create_proxy(&proxy).expect("create proxy");
+
+        // 1. create_profile with partial-GeoIP proxy syncs timezone, locale, camoucat.config, webrtc:ipv4
+        let created = service::create_profile(
+            &state,
+            crate::models::CreateProfileReq {
+                name: "DE Camou".to_string(),
+                engine: EngineType::Camoucat,
+                os_target: Some(crate::models::OsTarget::Windows),
+                core_policy: None,
+                pinned_core_version: None,
+                fingerprint: None,
+                proxy_id: Some(proxy.id.clone()),
+                group_name: None,
+                tags: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect("create");
+        assert_eq!(created.profile.fingerprint.timezone, "Europe/Berlin");
+        assert_eq!(created.profile.fingerprint.locale, "de-DE");
+        assert_eq!(
+            created.profile.fingerprint.webrtc_ipv4.as_deref(),
+            Some("203.0.113.42")
+        );
+        let camou_cfg = &created
+            .profile
+            .fingerprint
+            .camoucat
+            .as_ref()
+            .expect("camoucat")
+            .config;
+        assert_eq!(
+            camou_cfg.get("timezone").and_then(|v| v.as_str()),
+            Some("Europe/Berlin")
+        );
+        assert_eq!(
+            camou_cfg.get("webrtc:ipv4").and_then(|v| v.as_str()),
+            Some("203.0.113.42")
+        );
+
+        // 2. Clearing proxy_id via update_profile clears stale webrtc_ipv4
+        let cleared = service::update_profile(
+            &state,
+            &created.profile.id,
+            crate::models::UpdateProfileReq {
+                proxy_id: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("clear proxy");
+        assert_eq!(cleared.profile.proxy_id, None);
+        assert_eq!(cleared.profile.fingerprint.webrtc_ipv4, None);
+        assert!(cleared
+            .profile
+            .fingerprint
+            .camoucat
+            .as_ref()
+            .expect("camoucat")
+            .config
+            .get("webrtc:ipv4")
+            .is_none());
+
+        // 3. bulk_profiles(AssignProxy) syncs stopped profile's GeoIP & exit_ip, and unassign clears it
+        service::bulk_profiles(
+            std::sync::Arc::clone(&state),
+            crate::models::BulkProfileReq {
+                action: crate::models::BulkProfileAction::AssignProxy,
+                ids: vec![created.profile.id.clone()],
+                proxy_id: Some(proxy.id.clone()),
+                group_name: None,
+                enable_debug: false,
+                confirm: false,
+            },
+        )
+        .await
+        .expect("bulk assign");
+        let after_bulk = state
+            .db
+            .get_profile_required(&created.profile.id)
+            .expect("reload");
+        assert_eq!(
+            after_bulk.fingerprint.webrtc_ipv4.as_deref(),
+            Some("203.0.113.42")
+        );
+        assert_eq!(after_bulk.fingerprint.timezone, "Europe/Berlin");
+
+        service::bulk_profiles(
+            std::sync::Arc::clone(&state),
+            crate::models::BulkProfileReq {
+                action: crate::models::BulkProfileAction::AssignProxy,
+                ids: vec![created.profile.id.clone()],
+                proxy_id: None,
+                group_name: None,
+                enable_debug: false,
+                confirm: false,
+            },
+        )
+        .await
+        .expect("bulk clear");
+        let after_clear = state
+            .db
+            .get_profile_required(&created.profile.id)
+            .expect("reload cleared");
+        assert_eq!(after_clear.fingerprint.webrtc_ipv4, None);
+    }
+
+    #[tokio::test]
+    async fn launch_profile_auto_syncs_stale_ua_and_brand_version_to_resolved_core() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut paths = crate::config::AppPaths::from_root(tmp.path().to_path_buf());
+        paths.system_camoucat_cache = None;
+        paths.ensure_dirs().expect("dirs");
+        let db = crate::db::Database::open_in_memory().expect("db");
+        let state = std::sync::Arc::new(crate::config::AppState::from_parts(
+            paths,
+            db,
+            "tok".to_string(),
+        ));
+
+        let now = crate::models::now_rfc3339();
+
+        // 1. Seed a managed Chromium 150.0.7871.186 core with a non-executable stub binary so
+        //    resolve_core_for_profile + smart_ua_sync + build_launch_spec execute hermetically
+        //    without ever spawning a real browser process.
+        let chrom_ver = "150.0.7871.186";
+        let chrom_dir = state.paths.cores_dir.join("chromium").join(chrom_ver);
+        std::fs::create_dir_all(&chrom_dir).expect("mkdir chrom core");
+        #[cfg(windows)]
+        let chrom_bin_name = "chrome.exe";
+        #[cfg(not(windows))]
+        let chrom_bin_name = "chrome";
+        let chrom_bin = chrom_dir.join(chrom_bin_name);
+        std::fs::write(&chrom_bin, b"non-executable-stub").expect("write chrom stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&chrom_bin, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        state
+            .db
+            .upsert_core_version(&crate::models::CoreVersion {
+                id: None,
+                engine: EngineType::Chromium,
+                version: chrom_ver.to_string(),
+                channel: "managed".to_string(),
+                rel_path: format!("cores/chromium/{chrom_ver}"),
+                binary_rel_path: format!("cores/chromium/{chrom_ver}/{chrom_bin_name}"),
+                sha256: None,
+                size_bytes: 19,
+                is_active: true,
+                installed_at: now.clone(),
+                metadata: serde_json::json!({}),
+            })
+            .expect("upsert chrom core");
+        state
+            .db
+            .set_active_core(EngineType::Chromium, chrom_ver)
+            .expect("activate chrom core");
+
+        // Create a Chromium profile with an intentionally stale Chrome/136 fingerprint.
+        let mut stale_chr_fp = fingerprint::generate_fingerprint(
+            EngineType::Chromium,
+            crate::models::OsTarget::Windows,
+            Some("136.0.0.0"),
+        );
+        stale_chr_fp.browser_major_version = 136;
+        stale_chr_fp.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36".to_string();
+        if let Some(ref mut chr) = stale_chr_fp.chromium {
+            chr.brand_version = "136.0.0.0".to_string();
+        }
+        let orig_seed = stale_chr_fp.chromium.as_ref().expect("chr").seed;
+        let orig_vendor = stale_chr_fp.webgl_vendor.clone();
+        let orig_renderer = stale_chr_fp.webgl_renderer.clone();
+        let orig_w = stale_chr_fp.screen_width;
+        let orig_h = stale_chr_fp.screen_height;
+        let orig_tz = stale_chr_fp.timezone.clone();
+        let orig_locale = stale_chr_fp.locale.clone();
+        let orig_hw = stale_chr_fp.hardware_concurrency;
+
+        let chr_created = service::create_profile(
+            &state,
+            crate::models::CreateProfileReq {
+                name: "Stale Chrome 136".to_string(),
+                engine: EngineType::Chromium,
+                os_target: Some(crate::models::OsTarget::Windows),
+                core_policy: Some(crate::models::CorePolicy::Auto),
+                pinned_core_version: None,
+                fingerprint: Some(stale_chr_fp),
+                proxy_id: None,
+                group_name: None,
+                tags: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect("create stale chromium profile");
+
+        let launch_err = service::launch_profile(
+            std::sync::Arc::clone(&state),
+            &chr_created.profile.id,
+            crate::models::LaunchProfileReq::default(),
+        )
+        .await
+        .expect_err("non-executable stub must not spawn");
+        assert!(
+            !matches!(launch_err, crate::error::AppError::NotFound(_)),
+            "core resolution should succeed before spawn fails: {launch_err:?}"
+        );
+
+        let synced_chr = state
+            .db
+            .get_profile_required(&chr_created.profile.id)
+            .expect("reload chromium profile");
+        assert_eq!(synced_chr.fingerprint.browser_major_version, 150);
+        assert!(
+            synced_chr
+                .fingerprint
+                .user_agent
+                .contains("Chrome/150.0.0.0"),
+            "expected synced Chrome/150 UA, got {}",
+            synced_chr.fingerprint.user_agent
+        );
+        assert!(!synced_chr.fingerprint.user_agent.contains("Chrome/136"));
+        let synced_chr_cfg = synced_chr.fingerprint.chromium.as_ref().expect("chr");
+        assert_eq!(synced_chr_cfg.brand_version, chrom_ver);
+        assert_eq!(synced_chr_cfg.seed, orig_seed);
+        assert_eq!(synced_chr.fingerprint.webgl_vendor, orig_vendor);
+        assert_eq!(synced_chr.fingerprint.webgl_renderer, orig_renderer);
+        assert_eq!(synced_chr.fingerprint.screen_width, orig_w);
+        assert_eq!(synced_chr.fingerprint.screen_height, orig_h);
+        assert_eq!(synced_chr.fingerprint.timezone, orig_tz);
+        assert_eq!(synced_chr.fingerprint.locale, orig_locale);
+        assert_eq!(synced_chr.fingerprint.hardware_concurrency, orig_hw);
+
+        // Verify Chromium launch spec reflects the synced 4-part brand version.
+        let spec = crate::engine::engine_for(EngineType::Chromium)
+            .build_launch_spec(&crate::LaunchContext {
+                profile: synced_chr,
+                core_dir: chrom_dir,
+                user_data_dir: tmp.path().join("ud-chr"),
+                relay_port: None,
+                debug_port: None,
+                window_class: "test-cls".to_string(),
+                start_url: None,
+                extra_args: Vec::new(),
+            })
+            .expect("build launch spec");
+        assert!(
+            spec.args
+                .iter()
+                .any(|arg| arg == &format!("--fingerprint-brand-version={chrom_ver}")),
+            "expected synced --fingerprint-brand-version flag in {:?}",
+            spec.args
+        );
+
+        // 2. Seed a managed Camoucat 159.0-beta.48-712e6b1c core and verify stale Firefox/135 UA syncs.
+        let camou_ver = "159.0-beta.48-712e6b1c";
+        let camou_dir = state.paths.cores_dir.join("camoucat").join(camou_ver);
+        std::fs::create_dir_all(&camou_dir).expect("mkdir camou core");
+        #[cfg(windows)]
+        let camou_bin_name = "camoucat.exe";
+        #[cfg(not(windows))]
+        let camou_bin_name = "camoucat";
+        let camou_bin = camou_dir.join(camou_bin_name);
+        std::fs::write(&camou_bin, b"non-executable-stub").expect("write camou stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&camou_bin, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        state
+            .db
+            .upsert_core_version(&crate::models::CoreVersion {
+                id: None,
+                engine: EngineType::Camoucat,
+                version: camou_ver.to_string(),
+                channel: "managed".to_string(),
+                rel_path: format!("cores/camoucat/{camou_ver}"),
+                binary_rel_path: format!("cores/camoucat/{camou_ver}/{camou_bin_name}"),
+                sha256: None,
+                size_bytes: 19,
+                is_active: true,
+                installed_at: now,
+                metadata: serde_json::json!({}),
+            })
+            .expect("upsert camou core");
+        state
+            .db
+            .set_active_core(EngineType::Camoucat, camou_ver)
+            .expect("activate camou core");
+
+        let stale_camou_fp = fingerprint::generate_fingerprint(
+            EngineType::Camoucat,
+            crate::models::OsTarget::Linux,
+            Some("135.0-beta.1"),
+        );
+        let camou_vendor = stale_camou_fp.webgl_vendor.clone();
+        let camou_renderer = stale_camou_fp.webgl_renderer.clone();
+        let camou_w = stale_camou_fp.screen_width;
+        let camou_h = stale_camou_fp.screen_height;
+
+        let camou_created = service::create_profile(
+            &state,
+            crate::models::CreateProfileReq {
+                name: "Stale Camoucat 135".to_string(),
+                engine: EngineType::Camoucat,
+                os_target: Some(crate::models::OsTarget::Linux),
+                core_policy: Some(crate::models::CorePolicy::Auto),
+                pinned_core_version: None,
+                fingerprint: Some(stale_camou_fp),
+                proxy_id: None,
+                group_name: None,
+                tags: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect("create stale camoucat profile");
+
+        let _ = service::launch_profile(
+            std::sync::Arc::clone(&state),
+            &camou_created.profile.id,
+            crate::models::LaunchProfileReq::default(),
+        )
+        .await
+        .expect_err("non-executable stub must not spawn");
+
+        let synced_camou = state
+            .db
+            .get_profile_required(&camou_created.profile.id)
+            .expect("reload camoucat profile");
+        assert_eq!(synced_camou.fingerprint.browser_major_version, 159);
+        assert!(synced_camou.fingerprint.user_agent.contains("rv:159.0"));
+        assert!(synced_camou
+            .fingerprint
+            .user_agent
+            .contains("Firefox/159.0"));
+        let camou_cfg = &synced_camou
+            .fingerprint
+            .camoucat
+            .as_ref()
+            .expect("camoucat")
+            .config;
+        assert!(camou_cfg
+            .get("navigator.userAgent")
+            .and_then(|v| v.as_str())
+            .expect("navigator.userAgent")
+            .contains("Firefox/159.0"));
+        assert!(camou_cfg
+            .get("headers.User-Agent")
+            .and_then(|v| v.as_str())
+            .expect("headers.User-Agent")
+            .contains("Firefox/159.0"));
+        assert_eq!(synced_camou.fingerprint.webgl_vendor, camou_vendor);
+        assert_eq!(synced_camou.fingerprint.webgl_renderer, camou_renderer);
+        assert_eq!(synced_camou.fingerprint.screen_width, camou_w);
+        assert_eq!(synced_camou.fingerprint.screen_height, camou_h);
     }
 }

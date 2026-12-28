@@ -301,94 +301,90 @@ impl CamoufoxApp {
                     for item in &backups_snapshot {
                         theme::subpanel_frame().show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(theme::mono_text(&item.filename, 12.5, TEXT_PRIMARY));
-                                    ui.add_space(3.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                        let mode_lbl = match item.mode {
-                                            BackupMode::Full => "Full",
-                                            BackupMode::Selected => "Selected",
-                                        };
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(theme::mono_text(
+                                        &item.filename,
+                                        12.5,
+                                        TEXT_PRIMARY,
+                                    ))
+                                    .truncate(),
+                                )
+                                .on_hover_text(&item.filename);
+
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    let mode_lbl = match item.mode {
+                                        BackupMode::Full => "Full",
+                                        BackupMode::Selected => "Selected",
+                                    };
+                                    theme::pill_badge(ui, mode_lbl, TEXT_PRIMARY, BG_SLATE_SOFT);
+                                    if item.encrypted {
                                         theme::pill_badge(
                                             ui,
-                                            mode_lbl,
-                                            TEXT_PRIMARY,
-                                            BG_SLATE_SOFT,
+                                            "Encrypted .cfbak",
+                                            ACCENT_INDIGO,
+                                            BG_INDIGO_SOFT,
                                         );
-                                        if item.encrypted {
-                                            theme::pill_badge(
-                                                ui,
-                                                "Encrypted .cfbak",
-                                                ACCENT_INDIGO,
-                                                BG_INDIGO_SOFT,
-                                            );
-                                        }
-                                        if item.cross_os_cookies {
-                                            theme::pill_badge(
-                                                ui,
-                                                "Cross-OS",
-                                                ACCENT_CYAN,
-                                                BG_CYAN_SOFT,
-                                            );
-                                        }
-                                        if item.exclude_cache {
-                                            theme::pill_badge(
-                                                ui,
-                                                "No Cache",
-                                                ACCENT_EMERALD,
-                                                BG_EMERALD_SOFT,
-                                            );
-                                        }
-                                    });
-                                    ui.add_space(3.0);
-                                    let meta = format!(
-                                        "{} · {} profiles · {}",
-                                        theme::format_bytes(item.size_bytes),
-                                        item.profile_count,
-                                        theme::format_short_datetime(&item.created_at)
-                                    );
-                                    ui.label(theme::muted_text(meta, 11.5));
-                                    if !item.notes.is_empty() {
-                                        ui.label(theme::muted_text(&item.notes, 11.5));
+                                    }
+                                    if item.cross_os_cookies {
+                                        theme::pill_badge(
+                                            ui,
+                                            "Cross-OS",
+                                            ACCENT_CYAN,
+                                            BG_CYAN_SOFT,
+                                        );
+                                    }
+                                    if item.exclude_cache {
+                                        theme::pill_badge(
+                                            ui,
+                                            "No Cache",
+                                            ACCENT_EMERALD,
+                                            BG_EMERALD_SOFT,
+                                        );
                                     }
                                 });
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if theme::compact_button(
-                                            ui,
-                                            "Xóa",
-                                            BG_ROSE_SOFT,
-                                            ACCENT_ROSE,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.backup_ui.delete_confirm_filename =
-                                                Some(item.filename.clone());
-                                        }
-                                        if theme::compact_button(
-                                            ui,
-                                            "Khôi phục",
-                                            BG_CYAN_SOFT,
-                                            ACCENT_CYAN,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.backup_ui.restore_modal =
-                                                Some(RestoreModalState {
-                                                    filename: item.filename.clone(),
-                                                    encrypted: item.encrypted,
-                                                    mode: RestoreMode::Merge,
-                                                    password: String::new(),
-                                                    confirmed: false,
-                                                    error: None,
-                                                });
-                                        }
-                                    },
+                                ui.add_space(4.0);
+                                let meta = format!(
+                                    "{} · {} profiles · {}",
+                                    theme::format_bytes(item.size_bytes),
+                                    item.profile_count,
+                                    theme::format_short_datetime(&item.created_at)
                                 );
+                                ui.label(theme::muted_text(meta, 11.5));
+                                if !item.notes.is_empty() {
+                                    ui.label(theme::muted_text(&item.notes, 11.5));
+                                }
+
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                    if theme::compact_button(
+                                        ui,
+                                        "Khôi phục",
+                                        BG_CYAN_SOFT,
+                                        ACCENT_CYAN,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.backup_ui.restore_modal = Some(RestoreModalState {
+                                            filename: item.filename.clone(),
+                                            encrypted: item.encrypted,
+                                            mode: RestoreMode::Merge,
+                                            password: String::new(),
+                                            confirmed: false,
+                                            error: None,
+                                        });
+                                    }
+                                    if theme::compact_button(ui, "Xóa", BG_ROSE_SOFT, ACCENT_ROSE)
+                                        .clicked()
+                                    {
+                                        self.backup_ui.delete_confirm_filename =
+                                            Some(item.filename.clone());
+                                    }
+                                });
                             });
                         });
                     }
@@ -500,16 +496,21 @@ impl CamoufoxApp {
                                 }
                             }
                         });
-                        if theme::ghost_button(ui, "Hủy").clicked() {
-                            close_clicked = true;
-                        }
+                        ui.add_enabled_ui(!restoring, |ui| {
+                            if theme::ghost_button(ui, "Hủy").clicked() {
+                                close_clicked = true;
+                            }
+                        });
                     });
                 });
                     });
             });
 
-        if close_clicked {
+        if close_clicked && !restoring {
             keep_open = false;
+        }
+        if restoring {
+            keep_open = true;
         }
 
         if let Some(req) = submit_req {

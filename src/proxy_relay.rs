@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -20,6 +20,7 @@ use crate::models::{Proxy, ProxyProtocol, RelayDiag};
 const INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_ACTIVE_CONNECTIONS: usize = 256;
 const SOCKS5_VERSION: u8 = 0x05;
 const SOCKS5_AUTH_NONE: u8 = 0x00;
 const SOCKS5_AUTH_USERPASS: u8 = 0x02;
@@ -147,38 +148,60 @@ impl LocalProxyRelay {
         let accept_profile_id = profile_id.clone();
         let accept_upstream = Arc::clone(&upstream_state);
         let accept_conns = Arc::clone(&active_connections);
+        let conn_semaphore = Arc::new(Semaphore::new(MAX_ACTIVE_CONNECTIONS));
         let mut accept_shutdown = shutdown_rx.clone();
 
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    changed = accept_shutdown.changed() => {
-                        if changed.is_err() || *accept_shutdown.borrow() {
-                            break;
-                        }
+                    _ = wait_for_shutdown(&mut accept_shutdown) => {
+                        break;
                     }
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, peer_addr)) => {
+                                let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                                    warn!(
+                                        profile_id = %accept_profile_id,
+                                        peer = %peer_addr,
+                                        limit = MAX_ACTIVE_CONNECTIONS,
+                                        "local proxy relay reached max active connections limit; dropping connection"
+                                    );
+                                    drop(stream);
+                                    continue;
+                                };
                                 let _ = stream.set_nodelay(true);
                                 let upstream_ref = Arc::clone(&accept_upstream);
                                 let conns_ref = Arc::clone(&accept_conns);
                                 let conn_shutdown = shutdown_rx.clone();
+                                let mut cancel_shutdown = shutdown_rx.clone();
                                 let pid = accept_profile_id.clone();
 
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     let _guard = ConnectionGuard::new(conns_ref);
-                                    if let Err(err) = handle_client_connection(
-                                        stream,
-                                        upstream_ref,
-                                        conn_shutdown,
-                                    ).await {
-                                        debug!(
-                                            profile_id = %pid,
-                                            peer = %peer_addr,
-                                            error = %err,
-                                            "relay client connection ended"
-                                        );
+                                    tokio::select! {
+                                        res = handle_client_connection(
+                                            stream,
+                                            upstream_ref,
+                                            conn_shutdown,
+                                        ) => {
+                                            if let Err(err) = res {
+                                                debug!(
+                                                    profile_id = %pid,
+                                                    peer = %peer_addr,
+                                                    error = %err,
+                                                    "relay client connection ended"
+                                                );
+                                            }
+                                        }
+                                        _ = wait_for_shutdown(&mut cancel_shutdown) => {
+                                            debug!(
+                                                profile_id = %pid,
+                                                peer = %peer_addr,
+                                                "relay client connection cancelled on shutdown"
+                                            );
+                                        }
                                     }
                                 });
                             }
@@ -188,7 +211,10 @@ impl LocalProxyRelay {
                                     error = %err,
                                     "local proxy relay accept error"
                                 );
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                tokio::select! {
+                                    _ = wait_for_shutdown(&mut accept_shutdown) => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                }
                             }
                         }
                     }
@@ -435,6 +461,17 @@ fn snapshot_upstream(lock: &RwLock<Option<Proxy>>) -> Option<Proxy> {
     lock.read().ok().and_then(|guard| guard.clone())
 }
 
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
 async fn handle_client_connection(
     client: TcpStream,
     upstream_lock: Arc<RwLock<Option<Proxy>>>,
@@ -466,107 +503,129 @@ async fn handle_local_socks5(
     upstream: Option<Proxy>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> AppResult<()> {
-    // 1. Read client greeting: [VER, NMETHODS, METHODS...]
-    let mut header = [0u8; 2];
-    tokio::time::timeout(INITIAL_READ_TIMEOUT, client.read_exact(&mut header))
-        .await
-        .map_err(|_| AppError::Internal("local SOCKS5 greeting timeout".to_string()))??;
+    let handshake_deadline = tokio::time::Instant::now() + INITIAL_READ_TIMEOUT;
 
-    if header[0] != SOCKS5_VERSION {
-        return Err(AppError::BadRequest("invalid local SOCKS5 version".into()));
-    }
-    let nmethods = usize::from(header[1]);
-    let mut methods = vec![0u8; nmethods];
-    if nmethods > 0 {
-        tokio::time::timeout(INITIAL_READ_TIMEOUT, client.read_exact(&mut methods))
-            .await
-            .map_err(|_| AppError::Internal("local SOCKS5 methods timeout".to_string()))??;
-    }
+    let target = tokio::time::timeout_at(handshake_deadline, async {
+        // 1. Read client greeting: [VER, NMETHODS, METHODS...]
+        let mut header = [0u8; 2];
+        client.read_exact(&mut header).await?;
 
-    if !methods.contains(&SOCKS5_AUTH_NONE) {
-        let _ = client
-            .write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NO_ACCEPTABLE])
-            .await;
-        return Err(AppError::BadRequest(
-            "local SOCKS5 client does not support NO_AUTH".into(),
-        ));
-    }
-    client
-        .write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NONE])
-        .await?;
-
-    // 2. Read client CONNECT request: [VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT]
-    let mut req_head = [0u8; 4];
-    tokio::time::timeout(INITIAL_READ_TIMEOUT, client.read_exact(&mut req_head))
-        .await
-        .map_err(|_| AppError::Internal("local SOCKS5 request timeout".to_string()))??;
-
-    if req_head[0] != SOCKS5_VERSION {
-        return Err(AppError::BadRequest(
-            "invalid local SOCKS5 request version".into(),
-        ));
-    }
-
-    let cmd = req_head[1];
-    let atyp = req_head[3];
-    let target = match atyp {
-        SOCKS5_ATYP_IPV4 => {
-            let mut buf = [0u8; 6];
-            client.read_exact(&mut buf).await?;
-            let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
-            let port = u16::from_be_bytes([buf[4], buf[5]]);
-            TargetAddr::Ip(IpAddr::V4(ip), port)
+        if header[0] != SOCKS5_VERSION {
+            return Err(AppError::BadRequest("invalid local SOCKS5 version".into()));
         }
-        SOCKS5_ATYP_IPV6 => {
-            let mut buf = [0u8; 18];
-            client.read_exact(&mut buf).await?;
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&buf[..16]);
-            let ip = Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([buf[16], buf[17]]);
-            TargetAddr::Ip(IpAddr::V6(ip), port)
+        let nmethods = usize::from(header[1]);
+        let mut methods = vec![0u8; nmethods];
+        if nmethods > 0 {
+            client.read_exact(&mut methods).await?;
         }
-        SOCKS5_ATYP_DOMAIN => {
-            let mut len_buf = [0u8; 1];
-            client.read_exact(&mut len_buf).await?;
-            let len = usize::from(len_buf[0]);
-            let mut buf = vec![0u8; len + 2];
-            client.read_exact(&mut buf).await?;
-            let domain = String::from_utf8(buf[..len].to_vec())
-                .map_err(|_| AppError::BadRequest("invalid UTF-8 SOCKS5 domain".into()))?;
-            let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
-            TargetAddr::Domain(domain, port)
+
+        if !methods.contains(&SOCKS5_AUTH_NONE) {
+            let _ = client
+                .write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NO_ACCEPTABLE])
+                .await;
+            return Err(AppError::BadRequest(
+                "local SOCKS5 client does not support NO_AUTH".into(),
+            ));
         }
-        other => {
-            send_socks5_reply(&mut client, 0x08).await?;
-            return Err(AppError::BadRequest(format!(
-                "unsupported SOCKS5 address type: {other:#x}"
+        client
+            .write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NONE])
+            .await?;
+
+        // 2. Read client CONNECT request: [VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT]
+        let mut req_head = [0u8; 4];
+        client.read_exact(&mut req_head).await?;
+
+        if req_head[0] != SOCKS5_VERSION {
+            return Err(AppError::BadRequest(
+                "invalid local SOCKS5 request version".into(),
+            ));
+        }
+
+        let cmd = req_head[1];
+        let atyp = req_head[3];
+        let target = match atyp {
+            SOCKS5_ATYP_IPV4 => {
+                let mut buf = [0u8; 6];
+                client.read_exact(&mut buf).await?;
+                let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
+                let port = u16::from_be_bytes([buf[4], buf[5]]);
+                TargetAddr::Ip(IpAddr::V4(ip), port)
+            }
+            SOCKS5_ATYP_IPV6 => {
+                let mut buf = [0u8; 18];
+                client.read_exact(&mut buf).await?;
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&buf[..16]);
+                let ip = Ipv6Addr::from(octets);
+                let port = u16::from_be_bytes([buf[16], buf[17]]);
+                TargetAddr::Ip(IpAddr::V6(ip), port)
+            }
+            SOCKS5_ATYP_DOMAIN => {
+                let mut len_buf = [0u8; 1];
+                client.read_exact(&mut len_buf).await?;
+                let len = usize::from(len_buf[0]);
+                let mut buf = vec![0u8; len + 2];
+                client.read_exact(&mut buf).await?;
+                if len == 0 {
+                    let _ = send_socks5_reply(&mut client, 0x04).await;
+                    return Err(AppError::BadRequest("empty SOCKS5 domain".into()));
+                }
+                let domain = String::from_utf8(buf[..len].to_vec())
+                    .map_err(|_| AppError::BadRequest("invalid UTF-8 SOCKS5 domain".into()))?;
+                let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
+                TargetAddr::Domain(domain, port)
+            }
+            other => {
+                let _ = send_socks5_reply(&mut client, 0x08).await;
+                return Err(AppError::BadRequest(format!(
+                    "unsupported SOCKS5 address type: {other:#x}"
+                )));
+            }
+        };
+
+        if cmd != SOCKS5_CMD_CONNECT {
+            let _ = send_socks5_reply(&mut client, 0x07).await;
+            return Err(AppError::Unsupported(format!(
+                "unsupported SOCKS5 command: {cmd:#x}"
             )));
         }
-    };
 
-    if cmd != SOCKS5_CMD_CONNECT {
-        send_socks5_reply(&mut client, 0x07).await?;
-        return Err(AppError::Unsupported(format!(
-            "unsupported SOCKS5 command: {cmd:#x}"
-        )));
-    }
+        if target.port() == 0 {
+            let _ = send_socks5_reply(&mut client, 0x04).await;
+            return Err(AppError::BadRequest(
+                "SOCKS5 target port must be > 0".into(),
+            ));
+        }
+
+        Ok(target)
+    })
+    .await
+    .map_err(|_| AppError::Internal("local SOCKS5 handshake timed out".to_string()))??;
 
     // 3. Connect to target via upstream (or direct if None).
     let (mut upstream_stream, upstream_leftover) =
         match connect_tunnel_via_upstream(&target, upstream.as_ref()).await {
             Ok(conn) => conn,
             Err(err) => {
-                let _ = send_socks5_reply(&mut client, 0x05).await;
+                let _ = tokio::time::timeout(
+                    INITIAL_READ_TIMEOUT,
+                    send_socks5_reply(&mut client, 0x05),
+                )
+                .await;
                 return Err(err);
             }
         };
 
     // 4. Reply success to browser & start bidirectional relay.
-    send_socks5_reply(&mut client, 0x00).await?;
-    if !upstream_leftover.is_empty() {
-        client.write_all(&upstream_leftover).await?;
-    }
+    tokio::time::timeout(INITIAL_READ_TIMEOUT, async {
+        send_socks5_reply(&mut client, 0x00).await?;
+        if !upstream_leftover.is_empty() {
+            client.write_all(&upstream_leftover).await?;
+        }
+        Ok::<(), AppError>(())
+    })
+    .await
+    .map_err(|_| AppError::Internal("local SOCKS5 reply write timed out".into()))??;
 
     relay_bidirectional(&mut client, &mut upstream_stream, shutdown_rx).await
 }
@@ -637,16 +696,26 @@ async fn handle_local_http(
                 }
             };
 
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        client.flush().await?;
+        tokio::time::timeout(INITIAL_READ_TIMEOUT, async {
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            client.flush().await?;
+            if !upstream_leftover.is_empty() {
+                client.write_all(&upstream_leftover).await?;
+            }
+            Ok::<(), AppError>(())
+        })
+        .await
+        .map_err(|_| AppError::Internal("local HTTP CONNECT response timed out".into()))??;
 
         if !client_leftover.is_empty() {
-            upstream_stream.write_all(&client_leftover).await?;
-        }
-        if !upstream_leftover.is_empty() {
-            client.write_all(&upstream_leftover).await?;
+            tokio::time::timeout(
+                UPSTREAM_CONNECT_TIMEOUT,
+                upstream_stream.write_all(&client_leftover),
+            )
+            .await
+            .map_err(|_| AppError::Internal("upstream initial tunnel write timed out".into()))??;
         }
 
         return relay_bidirectional(&mut client, &mut upstream_stream, shutdown_rx).await;
@@ -680,11 +749,16 @@ async fn handle_local_http(
                 build_http_proxy_auth_header(proxy).as_deref(),
                 true,
             );
-            upstream_stream.write_all(outbound.as_bytes()).await?;
-            if !client_leftover.is_empty() {
-                upstream_stream.write_all(&client_leftover).await?;
-            }
-            upstream_stream.flush().await?;
+            tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
+                upstream_stream.write_all(outbound.as_bytes()).await?;
+                if !client_leftover.is_empty() {
+                    upstream_stream.write_all(&client_leftover).await?;
+                }
+                upstream_stream.flush().await?;
+                Ok::<(), AppError>(())
+            })
+            .await
+            .map_err(|_| AppError::Internal("upstream HTTP request write timed out".into()))??;
 
             relay_bidirectional(&mut client, &mut upstream_stream, shutdown_rx).await
         }
@@ -698,11 +772,16 @@ async fn handle_local_http(
             };
             let outbound =
                 build_forwarded_http_request(method, &origin_path, version, &headers, None, false);
-            upstream_stream.write_all(outbound.as_bytes()).await?;
-            if !client_leftover.is_empty() {
-                upstream_stream.write_all(&client_leftover).await?;
-            }
-            upstream_stream.flush().await?;
+            tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
+                upstream_stream.write_all(outbound.as_bytes()).await?;
+                if !client_leftover.is_empty() {
+                    upstream_stream.write_all(&client_leftover).await?;
+                }
+                upstream_stream.flush().await?;
+                Ok::<(), AppError>(())
+            })
+            .await
+            .map_err(|_| AppError::Internal("upstream SOCKS5 HTTP write timed out".into()))??;
 
             relay_bidirectional(&mut client, &mut upstream_stream, shutdown_rx).await
         }
@@ -729,11 +808,16 @@ async fn handle_local_http(
 
             let outbound =
                 build_forwarded_http_request(method, &origin_path, version, &headers, None, false);
-            upstream_stream.write_all(outbound.as_bytes()).await?;
-            if !client_leftover.is_empty() {
-                upstream_stream.write_all(&client_leftover).await?;
-            }
-            upstream_stream.flush().await?;
+            tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
+                upstream_stream.write_all(outbound.as_bytes()).await?;
+                if !client_leftover.is_empty() {
+                    upstream_stream.write_all(&client_leftover).await?;
+                }
+                upstream_stream.flush().await?;
+                Ok::<(), AppError>(())
+            })
+            .await
+            .map_err(|_| AppError::Internal("direct HTTP request write timed out".into()))??;
 
             relay_bidirectional(&mut client, &mut upstream_stream, shutdown_rx).await
         }
@@ -844,8 +928,13 @@ fn build_forwarded_http_request(
 
 async fn write_http_error(stream: &mut TcpStream, status: &str) -> AppResult<()> {
     let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await?;
+    tokio::time::timeout(INITIAL_READ_TIMEOUT, async {
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| AppError::Internal("local HTTP error write timed out".into()))??;
     Ok(())
 }
 
@@ -919,8 +1008,9 @@ fn shared_upstream_tls_config() -> AppResult<Arc<rustls::ClientConfig>> {
 }
 
 async fn connect_upstream_http_stream(proxy: &Proxy) -> AppResult<UpstreamStream> {
+    let deadline = tokio::time::Instant::now() + UPSTREAM_CONNECT_TIMEOUT;
     let proxy_addr = format_host_port(&proxy.host, proxy.port);
-    let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&proxy_addr))
+    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(&proxy_addr))
         .await
         .map_err(|_| AppError::Internal("upstream HTTP proxy connect timed out".into()))??;
     let _ = tcp.set_nodelay(true);
@@ -941,15 +1031,12 @@ async fn connect_upstream_http_stream(proxy: &Proxy) -> AppResult<UpstreamStream
             ))
         })?;
     let connector = tokio_rustls::TlsConnector::from(shared_upstream_tls_config()?);
-    let tls_stream = tokio::time::timeout(
-        UPSTREAM_CONNECT_TIMEOUT,
-        connector.connect(server_name, tcp),
-    )
-    .await
-    .map_err(|_| AppError::Internal("upstream HTTPS proxy TLS handshake timed out".into()))?
-    .map_err(|err| {
-        AppError::Internal(format!("upstream HTTPS proxy TLS handshake failed: {err}"))
-    })?;
+    let tls_stream = tokio::time::timeout_at(deadline, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| AppError::Internal("upstream HTTPS proxy TLS handshake timed out".into()))?
+        .map_err(|err| {
+            AppError::Internal(format!("upstream HTTPS proxy TLS handshake failed: {err}"))
+        })?;
 
     Ok(UpstreamStream::Tls(Box::new(tls_stream)))
 }
@@ -994,10 +1081,15 @@ async fn http_connect_upstream(
     }
     req.push_str("Proxy-Connection: Keep-Alive\r\n\r\n");
 
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
+    let deadline = tokio::time::Instant::now() + UPSTREAM_CONNECT_TIMEOUT;
+    let (head_bytes, leftover) = tokio::time::timeout_at(deadline, async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+        read_http_head_until(&mut stream, deadline).await
+    })
+    .await
+    .map_err(|_| AppError::Internal("upstream HTTP CONNECT handshake timed out".into()))??;
 
-    let (head_bytes, leftover) = read_http_head(&mut stream).await?;
     let head_str = String::from_utf8_lossy(&head_bytes);
     let status_line = head_str.split("\r\n").next().unwrap_or("");
 
@@ -1019,15 +1111,15 @@ async fn http_connect_upstream(
 /// Establish a TCP tunnel through an upstream SOCKS5 proxy using RFC 1928 + RFC 1929.
 /// Domain targets are sent via `ATYP = 0x03` for remote DNS resolution (zero local DNS leaks).
 pub async fn socks5_connect(proxy: &Proxy, target: &TargetAddr) -> AppResult<TcpStream> {
+    let deadline = tokio::time::Instant::now() + UPSTREAM_CONNECT_TIMEOUT;
     let proxy_addr = format_host_port(&proxy.host, proxy.port);
-    let mut stream =
-        tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&proxy_addr))
-            .await
-            .map_err(|_| AppError::Internal("upstream SOCKS5 connect timed out".into()))??;
+    let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(&proxy_addr))
+        .await
+        .map_err(|_| AppError::Internal("upstream SOCKS5 connect timed out".into()))??;
     let _ = stream.set_nodelay(true);
 
-    tokio::time::timeout(
-        UPSTREAM_CONNECT_TIMEOUT,
+    tokio::time::timeout_at(
+        deadline,
         perform_socks5_handshake(&mut stream, proxy, target),
     )
     .await
@@ -1131,6 +1223,13 @@ async fn perform_socks5_handshake(
 }
 
 async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> AppResult<(Vec<u8>, Vec<u8>)> {
+    read_http_head_until(stream, tokio::time::Instant::now() + INITIAL_READ_TIMEOUT).await
+}
+
+async fn read_http_head_until<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    deadline: tokio::time::Instant,
+) -> AppResult<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
 
@@ -1146,7 +1245,7 @@ async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> AppResult<(Vec<
             ));
         }
 
-        let n = tokio::time::timeout(INITIAL_READ_TIMEOUT, stream.read(&mut chunk))
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| AppError::Internal("HTTP header read timed out".into()))??;
         if n == 0 {
@@ -1566,5 +1665,152 @@ mod tests {
             .await
             .expect("mock tls server validated ClientHello");
         relay.stop();
+    }
+
+    #[tokio::test]
+    async fn hung_local_socks5_partial_connect_cancels_immediately_on_stop() {
+        let relay = LocalProxyRelay::start("prof-hung-socks5", None)
+            .await
+            .expect("start relay");
+
+        let mut client = TcpStream::connect(relay.listen_addr())
+            .await
+            .expect("connect relay");
+        client
+            .write_all(&[SOCKS5_VERSION, 0x01, SOCKS5_AUTH_NONE])
+            .await
+            .expect("send greeting");
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.expect("read method");
+        assert_eq!(resp, [SOCKS5_VERSION, SOCKS5_AUTH_NONE]);
+
+        // Send partial CONNECT header missing the 6 IPv4+port bytes and stall.
+        client
+            .write_all(&[SOCKS5_VERSION, SOCKS5_CMD_CONNECT, 0x00, SOCKS5_ATYP_IPV4])
+            .await
+            .expect("send partial connect");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(relay.upstream_diag().active_connections, 1);
+
+        relay.stop();
+
+        let mut drain = [0u8; 16];
+        let closed = tokio::time::timeout(Duration::from_millis(500), client.read(&mut drain))
+            .await
+            .expect("hung SOCKS5 client must close promptly on relay.stop()")
+            .expect("read eof");
+        assert_eq!(closed, 0, "expected EOF after relay stop");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(relay.upstream_diag().active_connections, 0);
+    }
+
+    #[tokio::test]
+    async fn hung_upstream_http_connect_cancels_immediately_on_stop() {
+        let blackhole = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole");
+        let blackhole_port = blackhole.local_addr().expect("addr").port();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let _blackhole_task = tokio::spawn(async move {
+            let (sock, _) = blackhole.accept().await.expect("accept blackhole");
+            let _ = accepted_tx.send(());
+            // Hold socket open without replying until test drops task.
+            let _keep_open = sock;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let upstream = make_proxy(ProxyProtocol::Http, "127.0.0.1", blackhole_port, None, None);
+        let relay = LocalProxyRelay::start("prof-hung-connect", Some(upstream))
+            .await
+            .expect("start relay");
+
+        let mut client = TcpStream::connect(relay.listen_addr())
+            .await
+            .expect("connect relay");
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .expect("send connect");
+
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("blackhole accepted upstream connect")
+            .expect("oneshot ok");
+        assert_eq!(relay.upstream_diag().active_connections, 1);
+
+        relay.stop();
+
+        let mut drain = [0u8; 16];
+        let closed = tokio::time::timeout(Duration::from_millis(500), client.read(&mut drain))
+            .await
+            .expect("hung CONNECT client must close promptly on relay.stop()")
+            .expect("read eof");
+        assert_eq!(closed, 0, "expected EOF after relay stop");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(relay.upstream_diag().active_connections, 0);
+    }
+
+    #[tokio::test]
+    async fn socks5_rejects_empty_domain_and_zero_port() {
+        let relay = LocalProxyRelay::start("prof-socks5-invalid", None)
+            .await
+            .expect("start relay");
+
+        // 1. Empty domain (len=0)
+        {
+            let mut c = TcpStream::connect(relay.listen_addr())
+                .await
+                .expect("connect");
+            c.write_all(&[0x05, 0x01, 0x00]).await.expect("greet");
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.expect("method");
+            c.write_all(&[0x05, 0x01, 0x00, 0x03, 0x00, 0x01, 0xBB])
+                .await
+                .expect("empty domain req");
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.expect("error reply");
+            assert_eq!(rep[0], 0x05);
+            assert_ne!(rep[1], 0x00);
+        }
+
+        // 2. Port 0 on IPv4
+        {
+            let mut c = TcpStream::connect(relay.listen_addr())
+                .await
+                .expect("connect");
+            c.write_all(&[0x05, 0x01, 0x00]).await.expect("greet");
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.expect("method");
+            c.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .expect("zero port req");
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.expect("error reply");
+            assert_eq!(rep[0], 0x05);
+            assert_ne!(rep[1], 0x00);
+        }
+
+        relay.stop();
+    }
+
+    #[tokio::test]
+    async fn read_http_head_enforces_total_deadline_against_slowloris() {
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let trickle = tokio::spawn(async move {
+            for _ in 0..20 {
+                if client.write_all(b"X-Slow: a\r\n").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+        let res = read_http_head_until(&mut server, deadline).await;
+        assert!(
+            res.is_err(),
+            "expected slowloris stream to hit total deadline"
+        );
+        trickle.abort();
     }
 }

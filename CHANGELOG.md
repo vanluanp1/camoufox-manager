@@ -8,6 +8,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.1.3] - 2026-12-28
+
+### Fixed (Deep Audit Track A — Fingerprint Coherence, Browser Realism & Leak Protection)
+* **Launch-Time Binary ↔ UA / Client Hints Alignment & Hardware Realism (`src/lib.rs`, `src/models.rs`, `src/fingerprint.rs`):**
+  * Invoked `fingerprint::smart_ua_sync` inside `service::launch_profile` immediately after `resolve_core_for_profile` (persisting `updated_at` when changed) so every launch aligns `User-Agent`, `Sec-CH-UA`, and full 4-part Chromium `--fingerprint-brand-version` to the resolved binary version while preserving hardware/seed/screen/GPU/locale/timezone.
+  * Bumped `DEFAULT_CHROMIUM_MAJOR` and `FingerprintConfig::baseline` Chromium default from `136` → `150`, added `MACOS_HW_CONCURRENCY_POOL = &[8, 10, 12, 16]` (preventing impossible 4-core Apple Silicon Macs), and added Windows 11 24H2 (`19.0.0`) & macOS Sequoia (`15.2.0`) platform versions.
+* **Chromium `--accept-lang`, WebRTC Dual-Switch, Memory, Window Clamp & Linux `Intl` (`src/fingerprint.rs`, `src/engine/chromium.rs`, `src/engine/mod.rs`, `src/models.rs`):**
+  * Added `format_chromium_accept_lang` / `sanitize_chromium_accept_lang` so Chromium `--accept-lang` strictly emits plain comma-separated BCP-47 tags without `;q=...` quality weights (fixing duplicated `Accept-Language: ...;q=0.9;q=0.8` and `navigator.languages` corruption on both fresh and legacy profiles).
+  * Emitted BOTH `--webrtc-ip-handling-policy=disable_non_proxied_udp` (Chromium 150+) and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` (Chromium 132–149), and added `--webrtc-ip-handling-policy` & `--disable-non-proxied-udp` to `ALWAYS_BLOCKED` `extra_args`.
+  * Clamped `--window-size` inside spoofed `avail` dimensions (`avail_w.min(1280),avail_h.min(720)`), emitted `--fingerprint-memory` when `device_memory > 0`, added `--fingerprint-platform-version` fallback, and set Linux `LANG`/`LC_ALL` POSIX UTF-8 env (`bcp47_to_posix_utf8`) so ICU/`Intl` matches `--lang`.
+* **Camoucat Linux `FONTCONFIG_FILE`, Startup `Intl`, Window Clamp, Config Projection & Partial GeoIP/WebRTC (`src/engine/camoucat.rs`, `src/fingerprint.rs`, `src/lib.rs`, `src/api.rs`):**
+  * Generated per-profile `<user_data_dir>/camoucat-fonts.conf` from `<core_dir>/fontconfig/{windows,macos,linux}/fonts.conf` + `fonts/groups.json` and exported `FONTCONFIG_FILE` on Linux so spoofed Windows/macOS fonts render cleanly with zero host Linux font leaks.
+  * Injected `intl.locale.requested` and `intl.accept_languages` into `CAMOU_PREFS_*` when unset, clamped `-width`/`-height` inside spoofed avail dimensions (with GTK CSD margin) so `window.outer* <= screen.*`, and projected `navigator.appVersion`, `locale:language`/`region`/`all`, `screen.availTop`/`availLeft`, and `input:windowsKeyboard`.
+  * Kept WebRTC proxy-only prefs (`media.peerconnection.ice.proxy_only_if_behind_proxy` & `proxy_only_if_pbmode`) enabled whenever `relay_port > 0` (preventing UDP leaks after Direct → Proxy hot-swap).
+  * Wired `apply_proxy_geo_to_fingerprint` (handling partial GeoIP `country`/`timezone`/`exit_ip` → `webrtc:ipv4`/`ipv6` across create, update, bulk assign, and check) and `clear_proxy_network_fp` on proxy unassign or delete.
+
+### Hardened & Fixed (Deep Audit Track B — Backend Security, Relay, Core, Sync, Backup & MCP)
+* **Local Proxy Relay (`src/proxy_relay.rs`):** Enforced `MAX_ACTIVE_CONNECTIONS = 256` semaphore cap, wired `tokio::select!` shutdown cancellation across pre-tunnel SOCKS5/HTTP handshakes (immediate close on `stop_profile`), rejected empty SOCKS5 domains/zero ports, and added anti-slowloris `timeout_at` total header deadlines.
+* **Core Manager (`src/core_manager.rs`):** Added `60s` per-chunk streaming read timeout, cleaned up `.tmp/` and corrupt `.download` artifacts on extraction failure, bounded `core_tasks` map (`64` finished tasks), and sorted discovered cores deterministically by semver.
+* **Action Synchronizer (`src/synchronizer.rs`, `src/lib.rs`):** Serialized session lifecycle with a dedicated mutex lock and added `on_profile_stopped` hook in `service::stop_profile` to immediately prune stopped/deleted slaves and auto-stop sync when no slaves remain.
+* **Backup Merge & Decompression Caps (`src/backup.rs`):** Enforced `validate_safe_profile_id` in `RestoreMode::Merge`, required exact 5-field `(protocol, host, port, username, password)` match before reusing existing proxies on ID collision, and enforced zip-bomb limits (`16 MiB` metadata, `100,000` entries, `4 GiB` total extracted bytes).
+* **Fingerprint Bounds & MCP Batch Cap (`src/lib.rs`, `src/mcp.rs`):** Extended `validate_profile_fingerprint` to reject out-of-range `GeoLocation`, zero/negative screen dimensions, `DPR`, `CPU`, and `color_depth`; enforced `MAX_MCP_BATCH_SIZE = 64` returning JSON-RPC `-32600` on oversized batches.
+
+### Fixed (Deep Audit Track C — Native GUI & Embedded Web UI Resilience)
+* **Ghost Selection Pruning & Visible Bulk Scoping (`src/gui/`, `web/app.js`):** Pruned deleted profile/proxy IDs across Backup, Sync, Tiler, Profiles, and Proxies selections; scoped bulk actions strictly to currently visible filtered rows; preserved Tiler uncheck state across live polls.
+* **Concurrency, Modal & Preview Guards (`src/gui/`, `web/app.js`):** Added `bulk_busy` / `savingSettings` guards, `Escape` & mid-flight modal close guards (with `confirmCallback` cleanup and always-closeable `CookiesModal`), synced `ProfileEditorModal` Pin core UA previews, added Sync Broadcast `https://` auto-prepend, and tightened narrow Backup/Diagnostics responsive layout (**139/139** offline Linux tests passing: `138` lib + `1` bin).
+
+---
+
 ## [0.1.2] - 2026-12-28
 
 ### Added & Improved (Documentation)

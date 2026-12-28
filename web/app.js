@@ -80,12 +80,18 @@
     checkingProxies: new Set(),
 
     tilerSelectedIds: new Set(),
+    tilerSelectionInitialized: false,
     syncSelectedSlaves: new Set(),
     syncLaunchIds: new Set(),
     backupSelectedIds: new Set(),
     installingCores: new Set(),
     activatingCores: new Set(),
     arrangingWindows: false,
+    bulkBusy: false,
+    savingSettings: false,
+    savingProfile: false,
+    importingCookies: false,
+    restoringBackup: false,
     restoreTargetEncrypted: false,
 
     diagLogLevel: 'ALL',
@@ -418,12 +424,24 @@
     el.classList.remove('hidden');
   }
 
-  function closeModal(id) {
+  function isModalBusy(id) {
+    if (id === 'modal-profile') return state.savingProfile;
+    if (id === 'modal-cookies') return state.importingCookies;
+    if (id === 'modal-restore') return state.restoringBackup;
+    return false;
+  }
+
+  function closeModal(id, force = false) {
+    if (!force && isModalBusy(id)) return;
     const el = $(id);
     if (!el) return;
     el.classList.add('hidden');
     if (id === 'modal-profile') {
       state.pendingProfileFingerprint = null;
+    } else if (id === 'modal-cookies') {
+      state.cookiesProfileId = null;
+    } else if (id === 'modal-confirm') {
+      state.confirmCallback = null;
     }
   }
 
@@ -552,10 +570,24 @@
       const nextSig = JSON.stringify(normalized);
       state.profiles = normalized;
 
-      // Prune stale selected IDs
+      // Prune stale selected IDs across all views (Profiles, Backup, Tiler, Sync)
       const validIds = new Set(normalized.map((p) => p.id));
+      const runningIds = new Set(normalized.filter((p) => p.running).map((p) => p.id));
+      const stoppedIds = new Set(normalized.filter((p) => !p.running).map((p) => p.id));
       for (const id of Array.from(state.selectedProfileIds)) {
         if (!validIds.has(id)) state.selectedProfileIds.delete(id);
+      }
+      for (const id of Array.from(state.backupSelectedIds)) {
+        if (!validIds.has(id)) state.backupSelectedIds.delete(id);
+      }
+      for (const id of Array.from(state.tilerSelectedIds)) {
+        if (!runningIds.has(id)) state.tilerSelectedIds.delete(id);
+      }
+      for (const id of Array.from(state.syncSelectedSlaves)) {
+        if (!runningIds.has(id)) state.syncSelectedSlaves.delete(id);
+      }
+      for (const id of Array.from(state.syncLaunchIds)) {
+        if (!stoppedIds.has(id)) state.syncLaunchIds.delete(id);
       }
 
       if (nextSig !== state.profilesSig || !silent) {
@@ -639,16 +671,34 @@
     return `<span class="badge ${info.cls}">${escapeHtml(info.label)}</span>`;
   }
 
+  function getVisibleSelectedProfileIds() {
+    return getFilteredProfiles()
+      .filter((p) => state.selectedProfileIds.has(p.id))
+      .map((p) => p.id);
+  }
+
+  function syncBulkButtonsState() {
+    document.querySelectorAll('[data-bulk-action]').forEach((btn) => {
+      btn.disabled = state.bulkBusy;
+    });
+    const clearBtn = $('btn-bulk-clear');
+    if (clearBtn) clearBtn.disabled = state.bulkBusy;
+  }
+
   function renderProfilesTable() {
     const tbody = $('profiles-tbody');
     if (!tbody) return;
     const filtered = getFilteredProfiles();
 
-    // Update bulk bar visibility
+    // Scope bulk bar count & visibility strictly to currently visible filtered rows
     const bulkBar = $('bulk-action-bar');
-    const selectedCount = state.selectedProfileIds.size;
+    const visibleSelectedIds = filtered
+      .filter((p) => state.selectedProfileIds.has(p.id))
+      .map((p) => p.id);
+    const selectedCount = visibleSelectedIds.length;
     $('bulk-selected-count').textContent = String(selectedCount);
     bulkBar.classList.toggle('hidden', selectedCount === 0);
+    syncBulkButtonsState();
 
     const selectAllCb = $('profiles-select-all');
     if (selectAllCb) {
@@ -809,6 +859,12 @@
         try {
           await apiFetch(`/api/profiles/${encodeURIComponent(profileId)}`, { method: 'DELETE' });
           state.selectedProfileIds.delete(profileId);
+          state.backupSelectedIds.delete(profileId);
+          state.tilerSelectedIds.delete(profileId);
+          state.syncSelectedSlaves.delete(profileId);
+          state.syncLaunchIds.delete(profileId);
+          if ($('prof-id').value.trim() === profileId) closeModal('modal-profile', true);
+          if (state.cookiesProfileId === profileId) closeModal('modal-cookies', true);
           showToast('Đã xóa profile', 'success');
           await loadProfiles();
         } catch (err) {
@@ -819,8 +875,11 @@
   }
 
   async function executeBulkProfiles(action, extra = {}) {
-    const ids = Array.from(state.selectedProfileIds);
+    if (state.bulkBusy) return;
+    const ids = getVisibleSelectedProfileIds();
     if (ids.length === 0) return;
+    state.bulkBusy = true;
+    syncBulkButtonsState();
     try {
       const res = await apiFetch('/api/profiles/bulk', {
         method: 'POST',
@@ -868,15 +927,27 @@
           : (res?.stopped ?? res?.updated ?? res?.deleted ?? ids.length);
         showToast(`Đã ${actionLabels[action] || action} cho ${count} profile`, 'success');
       }
-      if (action === 'delete') state.selectedProfileIds.clear();
+      if (action === 'delete') {
+        ids.forEach((id) => {
+          state.selectedProfileIds.delete(id);
+          state.backupSelectedIds.delete(id);
+          state.tilerSelectedIds.delete(id);
+          state.syncSelectedSlaves.delete(id);
+          state.syncLaunchIds.delete(id);
+        });
+      }
       await loadProfiles();
     } catch (err) {
       showToast(`Thao tác hàng loạt thất bại: ${err.message}`, 'error', 5000);
+    } finally {
+      state.bulkBusy = false;
+      syncBulkButtonsState();
     }
   }
 
   function openBulkAssignModal(type) {
-    const count = state.selectedProfileIds.size;
+    if (state.bulkBusy) return;
+    const count = getVisibleSelectedProfileIds().length;
     if (count === 0) return;
     $('bulk-assign-type').value = type;
     $('bulk-proxy-field').classList.toggle('hidden', type !== 'assign_proxy');
@@ -1009,6 +1080,7 @@
   }
 
   async function saveProfileForm(launchAfter = false) {
+    if (state.savingProfile) return;
     const errBox = $('prof-form-error');
     errBox.classList.add('hidden');
 
@@ -1068,6 +1140,7 @@
 
     const saveBtn = $('btn-save-profile');
     const launchBtn = $('btn-save-and-launch-profile');
+    state.savingProfile = true;
     saveBtn.disabled = true;
     launchBtn.disabled = true;
 
@@ -1080,7 +1153,7 @@
       const savedId = (saved && (saved.id || saved.profile?.id)) || id;
       saveDebugPref(savedId, enableDebug);
 
-      closeModal('modal-profile');
+      closeModal('modal-profile', true);
       showToast(id ? `Đã cập nhật profile "${name}"` : `Đã tạo profile "${name}"`, 'success');
       await loadProfiles();
 
@@ -1091,6 +1164,7 @@
       errBox.textContent = err.message;
       errBox.classList.remove('hidden');
     } finally {
+      state.savingProfile = false;
       saveBtn.disabled = false;
       launchBtn.disabled = false;
     }
@@ -1154,6 +1228,7 @@
   }
 
   async function importCookiesFromModal() {
+    if (state.importingCookies) return;
     const profileId = state.cookiesProfileId;
     if (!profileId) return;
     const errBox = $('cookies-modal-error');
@@ -1176,6 +1251,7 @@
     }
 
     const btn = $('btn-cookies-import');
+    state.importingCookies = true;
     btn.disabled = true;
     try {
       const res = await apiFetch(`/api/profiles/${encodeURIComponent(profileId)}/cookies`, {
@@ -1185,11 +1261,12 @@
       const count = res?.imported ?? cookies.length;
       $('cookies-count-badge').textContent = `${count} cookies`;
       showToast(`Đã nhập ${count} cookies vào profile`, 'success');
-      closeModal('modal-cookies');
+      closeModal('modal-cookies', true);
     } catch (err) {
       errBox.textContent = `Lỗi nhập cookies: ${err.message}`;
       errBox.classList.remove('hidden');
     } finally {
+      state.importingCookies = false;
       btn.disabled = false;
     }
   }
@@ -1225,12 +1302,21 @@
     });
   }
 
+  function getVisibleSelectedProxyIds() {
+    return getFilteredProxies()
+      .filter((px) => state.selectedProxyIds.has(px.id))
+      .map((px) => px.id);
+  }
+
   function renderProxiesTable() {
     const tbody = $('proxies-tbody');
     if (!tbody) return;
     const filtered = getFilteredProxies();
 
-    $('proxy-selected-count').textContent = String(state.selectedProxyIds.size);
+    const visibleSelectedProxyIds = filtered
+      .filter((px) => state.selectedProxyIds.has(px.id))
+      .map((px) => px.id);
+    $('proxy-selected-count').textContent = String(visibleSelectedProxyIds.length);
     const selectAll = $('proxies-select-all');
     if (selectAll) {
       selectAll.checked = filtered.length > 0 && filtered.every((px) => state.selectedProxyIds.has(px.id));
@@ -1480,16 +1566,21 @@
     // 1. Tiler running profile picker
     $('tiler-running-count').textContent = String(running.length);
     const tilerBox = $('tiler-profile-list');
+    const arrangeBtn = $('btn-arrange-now');
+    if (arrangeBtn) arrangeBtn.disabled = running.length === 0 || state.arrangingWindows;
     if (running.length === 0) {
+      state.tilerSelectedIds.clear();
+      state.tilerSelectionInitialized = false;
       tilerBox.innerHTML = '<div class="empty-inline">Chưa có profile nào đang chạy để sắp xếp.</div>';
     } else {
-      // Auto-select running profiles if none selected yet
+      // Auto-select running profiles only once on initial population so user unchecks persist across polls
       const runningIds = new Set(running.map((p) => p.id));
       for (const id of Array.from(state.tilerSelectedIds)) {
         if (!runningIds.has(id)) state.tilerSelectedIds.delete(id);
       }
-      if (state.tilerSelectedIds.size === 0) {
+      if (!state.tilerSelectionInitialized) {
         running.forEach((p) => state.tilerSelectedIds.add(p.id));
+        state.tilerSelectionInitialized = true;
       }
 
       tilerBox.innerHTML = running.map((p) => {
@@ -1617,7 +1708,7 @@
       showToast(`Xếp lưới thất bại: ${err.message}`, 'error', 5000);
     } finally {
       state.arrangingWindows = false;
-      if (btnArrange) btnArrange.disabled = false;
+      if (btnArrange) btnArrange.disabled = !state.profiles.some((p) => p.running);
       if (btnQuick) btnQuick.disabled = false;
     }
   }
@@ -2104,6 +2195,7 @@
 
   async function submitRestoreBackup(e) {
     e.preventDefault();
+    if (state.restoringBackup) return;
     const errBox = $('restore-modal-error');
     errBox.classList.add('hidden');
 
@@ -2127,6 +2219,7 @@
     }
 
     const btn = $('btn-confirm-restore');
+    state.restoringBackup = true;
     btn.disabled = true;
     btn.textContent = 'Đang khôi phục...';
     try {
@@ -2134,7 +2227,7 @@
         method: 'POST',
         body: { filename, mode, password, confirm: true },
       });
-      closeModal('modal-restore');
+      closeModal('modal-restore', true);
       showToast(`Đã khôi phục thành công từ ${filename}`, 'success', 4500);
       await Promise.allSettled([
         loadProfiles(),
@@ -2147,6 +2240,7 @@
       errBox.textContent = err.message;
       errBox.classList.remove('hidden');
     } finally {
+      state.restoringBackup = false;
       btn.textContent = 'Khôi phục ngay';
       btn.disabled = !$('restore-confirm').checked;
     }
@@ -2203,6 +2297,7 @@
   }
 
   async function saveSettings(partialOverride = null) {
+    if (state.savingSettings) return;
     let payload;
     if (partialOverride) {
       payload = { ...state.settings, ...partialOverride };
@@ -2224,6 +2319,12 @@
       };
     }
 
+    state.savingSettings = true;
+    const saveBtn = $('btn-save-settings');
+    const coreToggle = $('cores-auto-update-toggle');
+    if (saveBtn) saveBtn.disabled = true;
+    if (coreToggle) coreToggle.disabled = true;
+
     try {
       const updated = await apiFetch('/api/settings', {
         method: 'PUT',
@@ -2233,7 +2334,12 @@
       applySettingsToUI();
       showToast('Đã lưu cài đặt hệ thống', 'success');
     } catch (err) {
+      applySettingsToUI();
       showToast(`Lưu cài đặt thất bại: ${err.message}`, 'error');
+    } finally {
+      state.savingSettings = false;
+      if (saveBtn) saveBtn.disabled = false;
+      if (coreToggle) coreToggle.disabled = false;
     }
   }
 
@@ -2517,7 +2623,8 @@
       const item = e.target.closest('[data-quick-grid]');
       if (!item) return;
       $('quick-arrange-menu').classList.add('hidden');
-      const selectedRunning = state.profiles.filter((p) => p.running && state.selectedProfileIds.has(p.id));
+      const visibleSelectedSet = new Set(getVisibleSelectedProfileIds());
+      const selectedRunning = state.profiles.filter((p) => p.running && visibleSelectedSet.has(p.id));
       const targetProfiles = selectedRunning.length > 0 ? selectedRunning : state.profiles.filter((p) => p.running);
       const grid = item.dataset.quickGrid;
       const presets = {
@@ -2578,18 +2685,21 @@
 
     // Bulk actions bar
     $('btn-bulk-clear').addEventListener('click', () => {
-      state.selectedProfileIds.clear();
+      getVisibleSelectedProfileIds().forEach((id) => state.selectedProfileIds.delete(id));
       renderProfilesTable();
     });
     document.querySelectorAll('[data-bulk-action]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (state.bulkBusy) return;
         const action = btn.dataset.bulkAction;
         if (action === 'assign_proxy' || action === 'assign_group') {
           openBulkAssignModal(action);
         } else if (action === 'delete') {
+          const visibleCount = getVisibleSelectedProfileIds().length;
+          if (visibleCount === 0) return;
           openConfirm({
             title: 'Xóa hàng loạt Profile',
-            message: `Bạn có chắc muốn xóa vĩnh viễn ${state.selectedProfileIds.size} profile đã chọn?`,
+            message: `Bạn có chắc muốn xóa vĩnh viễn ${visibleCount} profile đã chọn?`,
             confirmLabel: 'Xóa tất cả đã chọn',
             onConfirm: () => executeBulkProfiles('delete'),
           });
@@ -2696,7 +2806,7 @@
       else if (btn.dataset.proxyAction === 'delete') confirmDeleteProxy(btn.dataset.id);
     });
     $('btn-check-selected-proxies').addEventListener('click', () => {
-      checkProxies(Array.from(state.selectedProxyIds));
+      checkProxies(getVisibleSelectedProxyIds());
     });
     $('btn-check-all-proxies').addEventListener('click', () => {
       checkProxies(state.proxies.map((px) => px.id));
@@ -2729,11 +2839,13 @@
     });
     $('btn-tiler-select-all').addEventListener('click', () => {
       state.profiles.filter((p) => p.running).forEach((p) => state.tilerSelectedIds.add(p.id));
+      state.tilerSelectionInitialized = true;
       renderSyncAndTiler();
     });
     $('tiler-profile-list').addEventListener('change', (e) => {
       const cb = e.target.closest('.tiler-prof-cb');
       if (!cb) return;
+      state.tilerSelectionInitialized = true;
       if (cb.checked) state.tilerSelectedIds.add(cb.dataset.id);
       else state.tilerSelectedIds.delete(cb.dataset.id);
     });

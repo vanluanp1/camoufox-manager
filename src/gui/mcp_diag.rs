@@ -519,9 +519,9 @@ impl CamoufoxApp {
 
             ui.add_space(10.0);
 
-            // Relays & Running Profiles
-            ui.columns(2, |cols| {
-                theme::subpanel_frame().show(&mut cols[0], |ui| {
+            // Relays & Running Profiles (collapse to single column on narrow windows)
+            let render_relays = |ui: &mut egui::Ui| {
+                theme::subpanel_frame().show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(theme::bold_text(
                         format!("Active Local Proxy Relays ({})", diag.active_relays.len()),
@@ -558,8 +558,10 @@ impl CamoufoxApp {
                             });
                     }
                 });
+            };
 
-                theme::subpanel_frame().show(&mut cols[1], |ui| {
+            let render_running = |ui: &mut egui::Ui| {
+                theme::subpanel_frame().show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(theme::bold_text(
                         format!("Running Profiles & Ports ({})", diag.running_profiles.len()),
@@ -595,7 +597,18 @@ impl CamoufoxApp {
                             });
                     }
                 });
-            });
+            };
+
+            if ui.available_width() >= 860.0 {
+                ui.columns(2, |cols| {
+                    render_relays(&mut cols[0]);
+                    render_running(&mut cols[1]);
+                });
+            } else {
+                render_relays(ui);
+                ui.add_space(8.0);
+                render_running(ui);
+            }
 
             ui.add_space(10.0);
 

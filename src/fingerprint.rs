@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::OnceLock;
 
 use rand::Rng;
@@ -16,7 +17,7 @@ pub const DEFAULT_CAMOU_CHUNK_BYTES: usize = 2048;
 pub const DEFAULT_CAMOUCAT_MAJOR: u32 = 159;
 
 /// Default Chromium major version when no core version is provided.
-pub const DEFAULT_CHROMIUM_MAJOR: u32 = 136;
+pub const DEFAULT_CHROMIUM_MAJOR: u32 = 150;
 
 #[derive(Clone, Copy)]
 struct ScreenPreset {
@@ -128,6 +129,7 @@ const LINUX_SCREENS: &[ScreenPreset] = &[
 ];
 
 const HW_CONCURRENCY_POOL: &[u32] = &[4, 8, 12, 16];
+const MACOS_HW_CONCURRENCY_POOL: &[u32] = &[8, 10, 12, 16];
 const DEVICE_MEMORY_POOL: &[u32] = &[8, 16];
 
 const WINDOWS_WEBGL_POOL: &[(&str, &str)] = &[
@@ -277,8 +279,8 @@ const DEFAULT_LOCALES: &[LocalePreset] = &[
     },
 ];
 
-const WINDOWS_PLATFORM_VERSIONS: &[&str] = &["10.0.0", "15.0.0"];
-const MACOS_PLATFORM_VERSIONS: &[&str] = &["13.6.7", "14.5.0", "14.6.1", "15.1.0"];
+const WINDOWS_PLATFORM_VERSIONS: &[&str] = &["10.0.0", "15.0.0", "19.0.0"];
+const MACOS_PLATFORM_VERSIONS: &[&str] = &["13.6.7", "14.5.0", "14.6.1", "15.1.0", "15.2.0"];
 const LINUX_PLATFORM_VERSIONS: &[&str] = &["6.6.0", "6.8.0", "6.11.0"];
 
 fn choose<'a, T>(rng: &mut impl Rng, slice: &'a [T]) -> &'a T {
@@ -328,6 +330,36 @@ fn format_accept_language(languages: &[String]) -> String {
         }
     }
     parts.join(",")
+}
+
+/// Format a plain comma-separated BCP-47 language list for Chromium's `--accept-lang` switch
+/// (Chromium automatically assigns `;q=` weights; embedding `;q=` corrupts `navigator.languages`).
+pub fn format_chromium_accept_lang(languages: &[String]) -> String {
+    let mut cleaned = Vec::with_capacity(languages.len());
+    for raw in languages {
+        let token = raw.split(';').next().unwrap_or("").trim();
+        if !token.is_empty() && !cleaned.iter().any(|existing: &String| existing == token) {
+            cleaned.push(token.to_string());
+        }
+    }
+    if cleaned.is_empty() {
+        "en-US,en".to_string()
+    } else {
+        cleaned.join(",")
+    }
+}
+
+/// Sanitize a stored Chromium `accept_lang` value by stripping any `;q=...` quality weights
+/// (e.g. legacy `"en-US,en;q=0.9"` -> `"en-US,en"`).
+pub fn sanitize_chromium_accept_lang(raw: &str) -> String {
+    let mut cleaned = Vec::new();
+    for segment in raw.split(',') {
+        let token = segment.split(';').next().unwrap_or("").trim();
+        if !token.is_empty() && !cleaned.iter().any(|existing: &String| existing == token) {
+            cleaned.push(token.to_string());
+        }
+    }
+    cleaned.join(",")
 }
 
 fn split_bcp47(locale: &str) -> (String, Option<String>) {
@@ -437,7 +469,13 @@ pub fn generate_fingerprint(
 
     let avail_width = screen.width;
     let avail_height = screen.height.saturating_sub(screen.avail_bottom_margin);
-    let hardware_concurrency = *choose(&mut rng, HW_CONCURRENCY_POOL);
+    let hardware_concurrency = *choose(
+        &mut rng,
+        match os {
+            OsTarget::Macos => MACOS_HW_CONCURRENCY_POOL,
+            OsTarget::Windows | OsTarget::Linux => HW_CONCURRENCY_POOL,
+        },
+    );
     let device_memory = *choose(&mut rng, DEVICE_MEMORY_POOL);
 
     let (webgl_vendor, webgl_renderer) = *choose(
@@ -525,6 +563,10 @@ pub fn generate_fingerprint(
             config.insert("locale:region".into(), Value::String(reg));
         }
         config.insert("locale:all".into(), Value::String(languages.join(",")));
+        config.insert(
+            "input:windowsKeyboard".into(),
+            Value::Bool(os == OsTarget::Windows),
+        );
 
         Some(CamoucatFingerprint {
             config,
@@ -555,7 +597,7 @@ pub fn generate_fingerprint(
             hardware_concurrency,
             timezone: timezone.clone(),
             lang: locale.clone(),
-            accept_lang: format_accept_language(&languages),
+            accept_lang: format_chromium_accept_lang(&languages),
             extra_args: Vec::new(),
         })
     } else {
@@ -599,62 +641,140 @@ pub fn apply_geoip_to_fingerprint(
     country: Option<&str>,
     timezone: Option<&str>,
 ) {
-    fp.geolocation = Some(geo.clone());
+    apply_proxy_geo_to_fingerprint(fp, Some(geo), country, timezone, None);
+}
 
-    if let Some(tz) = timezone.map(str::trim).filter(|s| !s.is_empty()) {
+/// Synchronize partial or full proxy GeoIP metadata (`geo`, `country`, `timezone`, and `exit_ip`
+/// for `webrtc:ipv4`/`webrtc:ipv6`) into a profile's unified fingerprint and engine-specific maps.
+pub fn apply_proxy_geo_to_fingerprint(
+    fp: &mut FingerprintConfig,
+    geo: Option<&GeoLocation>,
+    country: Option<&str>,
+    timezone: Option<&str>,
+    exit_ip: Option<&str>,
+) {
+    if let Some(g) = geo {
+        fp.geolocation = Some(g.clone());
+    }
+
+    let tz_clean = timezone.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(tz) = tz_clean {
         fp.timezone = tz.to_string();
     }
 
-    if let Some(cc) = country.map(str::trim).filter(|s| !s.is_empty()) {
+    let country_clean = country.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(cc) = country_clean {
         let (locale, langs) = locale_for_country(cc);
         fp.locale = locale.to_string();
         fp.languages = langs.iter().map(|s| (*s).to_string()).collect();
     }
 
-    let accept_lang = format_accept_language(&fp.languages);
+    let parsed_ip = exit_ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| raw.parse::<IpAddr>().ok());
+    if let Some(ip) = parsed_ip {
+        match ip {
+            IpAddr::V4(v4) => {
+                fp.webrtc_ipv4 = Some(v4.to_string());
+                fp.webrtc_ipv6 = None;
+            }
+            IpAddr::V6(v6) => {
+                fp.webrtc_ipv6 = Some(v6.to_string());
+                fp.webrtc_ipv4 = None;
+            }
+        }
+    }
+
+    let http_accept_lang = format_accept_language(&fp.languages);
+    let chromium_accept_lang = format_chromium_accept_lang(&fp.languages);
 
     if let Some(ref mut camou) = fp.camoucat {
-        camou
-            .config
-            .insert("geolocation:latitude".into(), Value::from(geo.latitude));
-        camou
-            .config
-            .insert("geolocation:longitude".into(), Value::from(geo.longitude));
-        camou
-            .config
-            .insert("geolocation:accuracy".into(), Value::from(geo.accuracy));
-        camou
-            .config
-            .insert("timezone".into(), Value::String(fp.timezone.clone()));
-        camou.config.insert(
-            "navigator.language".into(),
-            Value::String(fp.locale.clone()),
-        );
-        camou.config.insert(
-            "headers.Accept-Language".into(),
-            Value::String(accept_lang.clone()),
-        );
-
-        let (lang_code, region_code) = split_bcp47(&fp.locale);
-        camou
-            .config
-            .insert("locale:language".into(), Value::String(lang_code));
-        if let Some(reg) = region_code {
+        if let Some(g) = geo {
             camou
                 .config
-                .insert("locale:region".into(), Value::String(reg));
-        } else {
-            camou.config.remove("locale:region");
+                .insert("geolocation:latitude".into(), Value::from(g.latitude));
+            camou
+                .config
+                .insert("geolocation:longitude".into(), Value::from(g.longitude));
+            camou
+                .config
+                .insert("geolocation:accuracy".into(), Value::from(g.accuracy));
         }
-        camou
-            .config
-            .insert("locale:all".into(), Value::String(fp.languages.join(",")));
+
+        if tz_clean.is_some() || geo.is_some() {
+            camou
+                .config
+                .insert("timezone".into(), Value::String(fp.timezone.clone()));
+        }
+
+        if country_clean.is_some() || geo.is_some() {
+            camou.config.insert(
+                "navigator.language".into(),
+                Value::String(fp.locale.clone()),
+            );
+            camou.config.insert(
+                "headers.Accept-Language".into(),
+                Value::String(http_accept_lang),
+            );
+
+            let (lang_code, region_code) = split_bcp47(&fp.locale);
+            camou
+                .config
+                .insert("locale:language".into(), Value::String(lang_code));
+            if let Some(reg) = region_code {
+                camou
+                    .config
+                    .insert("locale:region".into(), Value::String(reg));
+            } else {
+                camou.config.remove("locale:region");
+            }
+            let locale_all = if fp.languages.is_empty() {
+                fp.locale.clone()
+            } else {
+                fp.languages.join(",")
+            };
+            camou
+                .config
+                .insert("locale:all".into(), Value::String(locale_all));
+        }
+
+        if let Some(ip) = parsed_ip {
+            match ip {
+                IpAddr::V4(v4) => {
+                    camou
+                        .config
+                        .insert("webrtc:ipv4".into(), Value::String(v4.to_string()));
+                    camou.config.remove("webrtc:ipv6");
+                }
+                IpAddr::V6(v6) => {
+                    camou
+                        .config
+                        .insert("webrtc:ipv6".into(), Value::String(v6.to_string()));
+                    camou.config.remove("webrtc:ipv4");
+                }
+            }
+        }
     }
 
     if let Some(ref mut chr) = fp.chromium {
-        chr.timezone = fp.timezone.clone();
-        chr.lang = fp.locale.clone();
-        chr.accept_lang = accept_lang;
+        if tz_clean.is_some() || geo.is_some() {
+            chr.timezone = fp.timezone.clone();
+        }
+        if country_clean.is_some() || geo.is_some() {
+            chr.lang = fp.locale.clone();
+            chr.accept_lang = chromium_accept_lang;
+        }
+    }
+}
+
+/// Clear proxy-derived WebRTC exit IP spoofing fields when a proxy is unassigned from a profile.
+pub fn clear_proxy_network_fp(fp: &mut FingerprintConfig) {
+    fp.webrtc_ipv4 = None;
+    fp.webrtc_ipv6 = None;
+    if let Some(ref mut camou) = fp.camoucat {
+        camou.config.remove("webrtc:ipv4");
+        camou.config.remove("webrtc:ipv6");
     }
 }
 
@@ -924,6 +1044,9 @@ pub fn build_camoucat_proxy_prefs(relay_port: u16, has_upstream_proxy: bool) -> 
 
     // WebRTC leak hardening (camoucat.cfg #538): keep host candidate with mDNS obfuscation
     // so ICE candidate shape matches stock Firefox while preventing WAN/LAN IP leaks.
+    // Whenever a local relay is attached (`relay_port > 0`), keep proxy_only enabled so live
+    // Direct -> Proxy hot-swaps never leak real WebRTC UDP traffic outside the proxy.
+    let enforce_proxy_only = relay_port > 0 || has_upstream_proxy;
     prefs.insert(
         "media.peerconnection.ice.no_host".into(),
         Value::Bool(false),
@@ -938,11 +1061,11 @@ pub fn build_camoucat_proxy_prefs(relay_port: u16, has_upstream_proxy: bool) -> 
     );
     prefs.insert(
         "media.peerconnection.ice.proxy_only_if_behind_proxy".into(),
-        Value::Bool(has_upstream_proxy),
+        Value::Bool(enforce_proxy_only),
     );
     prefs.insert(
         "media.peerconnection.ice.proxy_only_if_pbmode".into(),
-        Value::Bool(has_upstream_proxy),
+        Value::Bool(enforce_proxy_only),
     );
 
     prefs
@@ -986,6 +1109,15 @@ pub fn build_camoucat_config_value(fp: &FingerprintConfig) -> Value {
         .or_insert_with(|| Value::from(fp.avail_width));
     map.entry("screen.availHeight".to_string())
         .or_insert_with(|| Value::from(fp.avail_height));
+    map.entry("screen.availTop".to_string()).or_insert_with(|| {
+        Value::from(if fp.os == OsTarget::Macos {
+            25u32
+        } else {
+            0u32
+        })
+    });
+    map.entry("screen.availLeft".to_string())
+        .or_insert_with(|| Value::from(0u32));
     map.entry("screen.colorDepth".to_string())
         .or_insert_with(|| Value::from(fp.color_depth));
     map.entry("screen.pixelDepth".to_string())
@@ -998,6 +1130,23 @@ pub fn build_camoucat_config_value(fp: &FingerprintConfig) -> Value {
         .or_insert_with(|| Value::String(fp.webgl_renderer.clone()));
     map.entry("timezone".to_string())
         .or_insert_with(|| Value::String(fp.timezone.clone()));
+
+    let (lang_code, region_code) = split_bcp47(&fp.locale);
+    map.entry("locale:language".to_string())
+        .or_insert_with(|| Value::String(lang_code));
+    if let Some(reg) = region_code {
+        map.entry("locale:region".to_string())
+            .or_insert_with(|| Value::String(reg));
+    }
+    let locale_all = if fp.languages.is_empty() {
+        fp.locale.clone()
+    } else {
+        fp.languages.join(",")
+    };
+    map.entry("locale:all".to_string())
+        .or_insert_with(|| Value::String(locale_all));
+    map.entry("input:windowsKeyboard".to_string())
+        .or_insert_with(|| Value::Bool(fp.os == OsTarget::Windows));
 
     if !fp.fonts.is_empty() {
         map.entry("fonts".to_string())
@@ -1037,7 +1186,11 @@ mod tests {
             assert!(camou.user_agent.contains("rv:159.0"));
             assert!(camou.camoucat.is_some());
             assert!(camou.chromium.is_none());
-            assert!(HW_CONCURRENCY_POOL.contains(&camou.hardware_concurrency));
+            let expected_hw_pool = match os {
+                OsTarget::Macos => MACOS_HW_CONCURRENCY_POOL,
+                OsTarget::Windows | OsTarget::Linux => HW_CONCURRENCY_POOL,
+            };
+            assert!(expected_hw_pool.contains(&camou.hardware_concurrency));
             assert!(DEVICE_MEMORY_POOL.contains(&camou.device_memory));
             assert!(!camou.fonts.is_empty());
 
@@ -1074,6 +1227,19 @@ mod tests {
             assert!(chr_cfg.seed >= 100_000);
             assert_eq!(chr_cfg.platform, os.as_str());
             assert_eq!(chr_cfg.brand_version, "135.0.7049.41");
+            assert!(
+                !chr_cfg.accept_lang.contains(";q="),
+                "chromium accept_lang must not embed ;q= weights: {}",
+                chr_cfg.accept_lang
+            );
+            let cc_cfg = camou.camoucat.as_ref().expect("camoucat config");
+            assert_eq!(
+                cc_cfg
+                    .config
+                    .get("input:windowsKeyboard")
+                    .and_then(Value::as_bool),
+                Some(os == OsTarget::Windows)
+            );
         }
     }
 
@@ -1254,7 +1420,23 @@ mod tests {
             Some(false)
         );
 
-        // Verify direct mode prefs are also strictly typed.
+        // Verify direct-with-relay keeps WebRTC proxy_only enabled for safe Direct -> Proxy hot-swap.
+        let direct_relay_prefs = build_camoucat_proxy_prefs(41234, false);
+        validate_camou_prefs(&direct_relay_prefs).expect("valid direct-with-relay prefs");
+        assert_eq!(
+            direct_relay_prefs
+                .get("media.peerconnection.ice.proxy_only_if_behind_proxy")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            direct_relay_prefs
+                .get("media.peerconnection.ice.proxy_only_if_pbmode")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // Verify direct mode without relay prefs are also strictly typed.
         let direct_prefs = build_camoucat_proxy_prefs(0, false);
         validate_camou_prefs(&direct_prefs).expect("valid direct prefs");
         assert_eq!(
@@ -1274,6 +1456,173 @@ mod tests {
             let mut bad_map = Map::new();
             bad_map.insert("bad.pref".into(), bad);
             assert!(validate_camou_prefs(&bad_map).is_err());
+        }
+    }
+
+    #[test]
+    fn chromium_accept_lang_helpers_strip_q_weights() {
+        assert_eq!(
+            format_chromium_accept_lang(&[
+                "de-DE".into(),
+                "de".into(),
+                "en-US".into(),
+                "en".into()
+            ]),
+            "de-DE,de,en-US,en"
+        );
+        assert_eq!(
+            format_chromium_accept_lang(&["en-US".into(), "en;q=0.9".into(), "en".into()]),
+            "en-US,en"
+        );
+        assert_eq!(sanitize_chromium_accept_lang("en-US,en;q=0.9"), "en-US,en");
+        assert_eq!(
+            sanitize_chromium_accept_lang("de-DE, de;q=0.9, en-US;q=0.8, en;q=0.7"),
+            "de-DE,de,en-US,en"
+        );
+    }
+
+    #[test]
+    fn build_camoucat_config_projects_locale_avail_offsets_and_windows_keyboard() {
+        let win_base = FingerprintConfig::baseline(EngineType::Camoucat, OsTarget::Windows);
+        let win_val = build_camoucat_config_value(&win_base);
+        let win_obj = win_val.as_object().expect("json object");
+        assert_eq!(
+            win_obj.get("locale:language").and_then(Value::as_str),
+            Some("en")
+        );
+        assert_eq!(
+            win_obj.get("locale:region").and_then(Value::as_str),
+            Some("US")
+        );
+        assert_eq!(
+            win_obj.get("locale:all").and_then(Value::as_str),
+            Some("en-US,en")
+        );
+        assert_eq!(
+            win_obj.get("screen.availTop").and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            win_obj.get("screen.availLeft").and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            win_obj
+                .get("input:windowsKeyboard")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let mac_base = FingerprintConfig::baseline(EngineType::Camoucat, OsTarget::Macos);
+        let mac_val = build_camoucat_config_value(&mac_base);
+        let mac_obj = mac_val.as_object().expect("json object");
+        assert_eq!(
+            mac_obj.get("screen.availTop").and_then(Value::as_u64),
+            Some(25)
+        );
+        assert_eq!(
+            mac_obj
+                .get("input:windowsKeyboard")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn apply_proxy_geo_and_clear_network_fp_handle_partial_geo_and_webrtc_ip_families() {
+        let mut camou =
+            generate_fingerprint(EngineType::Camoucat, OsTarget::Windows, Some("159.0"));
+        apply_proxy_geo_to_fingerprint(
+            &mut camou,
+            None,
+            Some("DE"),
+            Some("Europe/Berlin"),
+            Some("203.0.113.7"),
+        );
+        assert_eq!(camou.timezone, "Europe/Berlin");
+        assert_eq!(camou.locale, "de-DE");
+        assert_eq!(camou.webrtc_ipv4.as_deref(), Some("203.0.113.7"));
+        assert!(camou.webrtc_ipv6.is_none());
+        let cc = camou.camoucat.as_ref().expect("camoucat");
+        assert_eq!(
+            cc.config.get("timezone").and_then(Value::as_str),
+            Some("Europe/Berlin")
+        );
+        assert_eq!(
+            cc.config.get("locale:all").and_then(Value::as_str),
+            Some("de-DE,de,en-US,en")
+        );
+        assert_eq!(
+            cc.config.get("webrtc:ipv4").and_then(Value::as_str),
+            Some("203.0.113.7")
+        );
+        assert!(cc.config.get("webrtc:ipv6").is_none());
+
+        // Switching to IPv6 removes stale IPv4 in both unified fp and camoucat.config.
+        apply_proxy_geo_to_fingerprint(&mut camou, None, None, None, Some("2001:db8::9"));
+        assert!(camou.webrtc_ipv4.is_none());
+        assert_eq!(camou.webrtc_ipv6.as_deref(), Some("2001:db8::9"));
+        let cc = camou.camoucat.as_ref().expect("camoucat");
+        assert!(cc.config.get("webrtc:ipv4").is_none());
+        assert_eq!(
+            cc.config.get("webrtc:ipv6").and_then(Value::as_str),
+            Some("2001:db8::9")
+        );
+
+        // Clearing proxy removes WebRTC IPs cleanly.
+        clear_proxy_network_fp(&mut camou);
+        assert!(camou.webrtc_ipv4.is_none());
+        assert!(camou.webrtc_ipv6.is_none());
+        let cc = camou.camoucat.as_ref().expect("camoucat");
+        assert!(cc.config.get("webrtc:ipv4").is_none());
+        assert!(cc.config.get("webrtc:ipv6").is_none());
+
+        // Chromium accept_lang stays plain BCP-47 CSV without `;q=`.
+        let mut chr = generate_fingerprint(
+            EngineType::Chromium,
+            OsTarget::Windows,
+            Some("150.0.7871.186"),
+        );
+        apply_proxy_geo_to_fingerprint(
+            &mut chr,
+            None,
+            Some("DE"),
+            Some("Europe/Berlin"),
+            Some("198.51.100.2"),
+        );
+        let ch = chr.chromium.as_ref().expect("chromium");
+        assert_eq!(ch.timezone, "Europe/Berlin");
+        assert_eq!(ch.lang, "de-DE");
+        assert_eq!(ch.accept_lang, "de-DE,de,en-US,en");
+        assert!(!ch.accept_lang.contains(";q="));
+    }
+
+    #[test]
+    fn default_chromium_major_is_modern_and_macos_cores_start_at_8() {
+        let default_chr = generate_fingerprint(EngineType::Chromium, OsTarget::Windows, None);
+        assert_eq!(default_chr.browser_major_version, DEFAULT_CHROMIUM_MAJOR);
+        assert_eq!(DEFAULT_CHROMIUM_MAJOR, 150);
+        assert!(default_chr.user_agent.contains("Chrome/150.0.0.0"));
+        assert_eq!(
+            default_chr.chromium.as_ref().expect("chr").brand_version,
+            "150.0.0.0"
+        );
+
+        for _ in 0..50 {
+            let mac_camou = generate_fingerprint(EngineType::Camoucat, OsTarget::Macos, None);
+            assert!(
+                mac_camou.hardware_concurrency >= 8
+                    && MACOS_HW_CONCURRENCY_POOL.contains(&mac_camou.hardware_concurrency),
+                "unexpected macOS core count: {}",
+                mac_camou.hardware_concurrency
+            );
+            let mac_chr = generate_fingerprint(EngineType::Chromium, OsTarget::Macos, None);
+            assert!(
+                mac_chr.hardware_concurrency >= 8
+                    && MACOS_HW_CONCURRENCY_POOL.contains(&mac_chr.hardware_concurrency),
+                "unexpected macOS Chromium core count: {}",
+                mac_chr.hardware_concurrency
+            );
         }
     }
 }

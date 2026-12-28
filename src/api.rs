@@ -503,6 +503,20 @@ async fn delete_proxy(
         return Err(AppError::NotFound(format!("proxy {id}")));
     }
 
+    {
+        let running = state.running_profiles.read().await;
+        for prof_id in &affected_profiles {
+            if running.contains_key(prof_id) {
+                continue;
+            }
+            if let Ok(Some(mut profile)) = state.db.get_profile(prof_id) {
+                crate::fingerprint::clear_proxy_network_fp(&mut profile.fingerprint);
+                profile.updated_at = crate::models::now_rfc3339();
+                let _ = state.db.update_profile(&profile);
+            }
+        }
+    }
+
     for prof_id in affected_profiles {
         let _ = service::hotswap_profile_relay(&state, &prof_id, None).await;
     }

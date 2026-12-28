@@ -368,9 +368,15 @@ impl CamoufoxApp {
 
             ui.add_space(12.0);
             let tiling_busy = self.tiling_busy;
+            let can_tile = !tiling_busy && !running_profiles.is_empty();
+            let tile_disabled_hint = if running_profiles.is_empty() {
+                "Chưa có profile nào đang chạy"
+            } else {
+                "Đang sắp xếp cửa sổ..."
+            };
             if ui
                 .add_enabled(
-                    !tiling_busy,
+                    can_tile,
                     egui::Button::new(theme::bold_text(
                         if tiling_busy {
                             "Đang xếp lưới..."
@@ -384,6 +390,7 @@ impl CamoufoxApp {
                     .corner_radius(CornerRadius::same(7))
                     .min_size(Vec2::new(ui.available_width(), 34.0)),
                 )
+                .on_disabled_hover_text(tile_disabled_hint)
                 .clicked()
             {
                 let ids: Vec<String> = self
@@ -592,10 +599,14 @@ impl CamoufoxApp {
                             .filter(|id| stopped_profiles.iter().any(|p| &p.profile.id == *id))
                             .cloned()
                             .collect();
-                        ui.add_enabled_ui(!sel_ids.is_empty(), |ui| {
-                            if theme::secondary_button(ui, "Mở các profile đã chọn với Debug Port")
-                                .clicked()
-                            {
+                        let bulk_busy = self.bulk_busy;
+                        ui.add_enabled_ui(!sel_ids.is_empty() && !bulk_busy, |ui| {
+                            let lbl = if bulk_busy {
+                                "Đang mở các profile..."
+                            } else {
+                                "Mở các profile đã chọn với Debug Port"
+                            };
+                            if theme::secondary_button(ui, lbl).clicked() {
                                 self.spawn_bulk_profiles(
                                     ctx,
                                     BulkProfileReq {
@@ -822,24 +833,49 @@ impl CamoufoxApp {
                 12.5,
                 TEXT_PRIMARY,
             ));
+            let broadcast_busy = self.sync_broadcast_busy;
+            let can_broadcast = sync_active && !broadcast_busy;
+            let mut trigger_broadcast = false;
             ui.horizontal(|ui| {
-                ui.add(
+                let url_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.sync_ui.broadcast_url)
                         .desired_width((ui.available_width() - 150.0).max(160.0))
                         .hint_text("https://browserscan.net"),
                 );
-                ui.add_enabled_ui(sync_active, |ui| {
-                    if theme::secondary_button(ui, "Mở URL đồng loạt").clicked() {
-                        let url = self.sync_ui.broadcast_url.trim().to_string();
-                        if !url.is_empty() {
-                            self.spawn_sync_navigate(ctx, url);
-                        }
+                if can_broadcast
+                    && url_resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
+                    trigger_broadcast = true;
+                }
+                ui.add_enabled_ui(can_broadcast, |ui| {
+                    let lbl = if broadcast_busy {
+                        "Đang gửi..."
+                    } else {
+                        "Mở URL đồng loạt"
+                    };
+                    if theme::secondary_button(ui, lbl).clicked() {
+                        trigger_broadcast = true;
                     }
                 });
             });
+            if trigger_broadcast {
+                match normalize_broadcast_url(&self.sync_ui.broadcast_url) {
+                    Some(normalized) => {
+                        self.sync_ui.broadcast_url = normalized.clone();
+                        self.spawn_sync_navigate(ctx, normalized);
+                    }
+                    None => {
+                        self.push_toast(
+                            theme::ToastKind::Warning,
+                            "Vui lòng nhập URL cần mở đồng loạt.",
+                        );
+                    }
+                }
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(sync_active, |ui| {
+                ui.add_enabled_ui(can_broadcast, |ui| {
                     if theme::secondary_button(ui, "Reload").clicked() {
                         self.spawn_sync_nav_action(ctx, "reload");
                     }
@@ -905,7 +941,11 @@ impl CamoufoxApp {
         });
     }
 
-    fn spawn_sync_navigate(&self, ctx: &egui::Context, url: String) {
+    fn spawn_sync_navigate(&mut self, ctx: &egui::Context, url: String) {
+        if self.sync_broadcast_busy {
+            return;
+        }
+        self.sync_broadcast_busy = true;
         let state = Arc::clone(&self.state);
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
@@ -919,7 +959,11 @@ impl CamoufoxApp {
         });
     }
 
-    fn spawn_sync_nav_action(&self, ctx: &egui::Context, action: &'static str) {
+    fn spawn_sync_nav_action(&mut self, ctx: &egui::Context, action: &'static str) {
+        if self.sync_broadcast_busy {
+            return;
+        }
+        self.sync_broadcast_busy = true;
         let state = Arc::clone(&self.state);
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
@@ -940,6 +984,47 @@ impl CamoufoxApp {
             ctx_clone.request_repaint();
         });
     }
+}
+
+/// Normalize a user-typed Quick Broadcast URL:
+/// - Trims whitespace and returns `None` if empty.
+/// - Auto-prepends `https://` for bare hostnames and `host:port` endpoints (e.g. `browserscan.net`, `localhost:8080/app`).
+/// - Preserves any explicit URI scheme (`http://`, `https://`, `javascript:`, `file:`, `data:`, `about:`)
+///   so backend validation cleanly rejects disallowed schemes instead of rewriting them into `https://...`.
+pub(crate) fn normalize_broadcast_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if has_explicit_scheme(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    Some(format!("https://{trimmed}"))
+}
+
+fn has_explicit_scheme(input: &str) -> bool {
+    let Some(colon_idx) = input.find(':') else {
+        return false;
+    };
+    let prefix = &input[..colon_idx];
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return false;
+    }
+    let rest = &input[colon_idx + 1..];
+    if rest.starts_with("//") {
+        return true;
+    }
+    // Distinguish `localhost:8080/path` (host:port) from schemes like `javascript:alert(1)` or `data:text/html,...`.
+    let port_segment = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let looks_like_port =
+        !port_segment.is_empty() && port_segment.bytes().all(|b| b.is_ascii_digit());
+    !looks_like_port
 }
 
 #[cfg(test)]
@@ -971,5 +1056,47 @@ mod tests {
         view.apply_settings_defaults(&settings);
         assert_eq!(view.cols, 4);
         assert_eq!(view.rows, 1);
+    }
+
+    #[test]
+    fn normalize_broadcast_url_prepends_https_only_when_scheme_omitted() {
+        assert_eq!(normalize_broadcast_url("   "), None);
+        assert_eq!(
+            normalize_broadcast_url("browserscan.net"),
+            Some("https://browserscan.net".to_string())
+        );
+        assert_eq!(
+            normalize_broadcast_url("  localhost:8080/test "),
+            Some("https://localhost:8080/test".to_string())
+        );
+        assert_eq!(
+            normalize_broadcast_url("127.0.0.1:8765"),
+            Some("https://127.0.0.1:8765".to_string())
+        );
+        assert_eq!(
+            normalize_broadcast_url("http://example.com/a"),
+            Some("http://example.com/a".to_string())
+        );
+        assert_eq!(
+            normalize_broadcast_url("HTTPS://example.com"),
+            Some("HTTPS://example.com".to_string())
+        );
+        // Explicit non-HTTP schemes must stay intact for backend validation to reject
+        assert_eq!(
+            normalize_broadcast_url("javascript:alert(1)"),
+            Some("javascript:alert(1)".to_string())
+        );
+        assert_eq!(
+            normalize_broadcast_url("file:///etc/passwd"),
+            Some("file:///etc/passwd".to_string())
+        );
+        assert_eq!(
+            normalize_broadcast_url("data:text/html,<h1>x</h1>"),
+            Some("data:text/html,<h1>x</h1>".to_string())
+        );
+        assert_eq!(
+            normalize_broadcast_url("about:blank"),
+            Some("about:blank".to_string())
+        );
     }
 }

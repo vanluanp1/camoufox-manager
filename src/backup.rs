@@ -46,6 +46,15 @@ const ARGON2_ITERATIONS: u32 = 2;
 const ARGON2_PARALLELISM: u32 = 1;
 const AES256_KEY_LEN: usize = 32;
 
+/// Maximum number of entries permitted in a single backup ZIP archive.
+pub const MAX_BACKUP_ARCHIVE_ENTRIES: usize = 100_000;
+
+/// Maximum decompressed byte size for JSON metadata entries (`manifest.json`, `profiles_export.json`, `cookies/*.json`).
+pub const MAX_BACKUP_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum cumulative decompressed bytes allowed across a single restore operation (zip-bomb defense).
+pub const MAX_BACKUP_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 const PORTABLE_CHROMIUM_COOKIES_FILE: &str = "camou_cookies_portable.json";
 const AUTO_BACKUP_PREFIX: &str = "auto-backup-";
 const LAST_AUTO_BACKUP_SETTING_KEY: &str = "last_auto_backup_at";
@@ -475,24 +484,29 @@ fn inspect_untracked_backup_file(path: &Path, filename: &str, size_bytes: u64) -
     if !encrypted {
         if let Ok(file) = File::open(path) {
             if let Ok(mut archive) = ZipArchive::new(file) {
-                if let Ok(mut manifest_entry) = archive.by_name("manifest.json") {
-                    let mut buf = String::new();
-                    if manifest_entry.read_to_string(&mut buf).is_ok() {
-                        if let Ok(manifest) = serde_json::from_str::<BackupManifest>(&buf) {
-                            return BackupInfo {
-                                id: format!("disk-{filename}"),
-                                filename: filename.to_string(),
-                                mode: manifest.mode,
-                                profile_count: manifest.profile_ids.len(),
-                                size_bytes,
-                                encrypted: false,
-                                exclude_cache: manifest.exclude_cache,
-                                cross_os_cookies: manifest.cross_os_cookies,
-                                source_os: manifest.source_os.as_str().to_string(),
-                                sha256,
-                                notes: "discovered on disk".to_string(),
-                                created_at: manifest.created_at,
-                            };
+                if archive.len() <= MAX_BACKUP_ARCHIVE_ENTRIES {
+                    if let Ok(mut manifest_entry) = archive.by_name("manifest.json") {
+                        if let Ok(buf) = read_entry_string_capped(
+                            &mut manifest_entry,
+                            "manifest.json",
+                            MAX_BACKUP_METADATA_BYTES,
+                        ) {
+                            if let Ok(manifest) = serde_json::from_str::<BackupManifest>(&buf) {
+                                return BackupInfo {
+                                    id: format!("disk-{filename}"),
+                                    filename: filename.to_string(),
+                                    mode: manifest.mode,
+                                    profile_count: manifest.profile_ids.len(),
+                                    size_bytes,
+                                    encrypted: false,
+                                    exclude_cache: manifest.exclude_cache,
+                                    cross_os_cookies: manifest.cross_os_cookies,
+                                    source_os: manifest.source_os.as_str().to_string(),
+                                    sha256,
+                                    notes: "discovered on disk".to_string(),
+                                    created_at: manifest.created_at,
+                                };
+                            }
                         }
                     }
                 }
@@ -938,6 +952,13 @@ fn restore_backup_blocking(
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|err| AppError::BadRequest(format!("invalid zip archive: {err}")))?;
 
+    if archive.len() > MAX_BACKUP_ARCHIVE_ENTRIES {
+        return Err(AppError::BadRequest(format!(
+            "backup archive exceeds maximum entry count ({} > {MAX_BACKUP_ARCHIVE_ENTRIES})",
+            archive.len()
+        )));
+    }
+
     // Validate EVERY entry upfront against Zip Slip before writing a single byte to disk.
     for idx in 0..archive.len() {
         let entry = archive
@@ -952,13 +973,13 @@ fn restore_backup_blocking(
         validate_zip_entry_path(name)?;
     }
 
-    // Parse & validate manifest.json.
+    // Parse & validate manifest.json with bounded decompression (zip-bomb defense).
     let manifest: BackupManifest = {
         let mut entry = archive.by_name("manifest.json").map_err(|_| {
             AppError::BadRequest("backup archive is missing manifest.json".to_string())
         })?;
-        let mut text = String::new();
-        entry.read_to_string(&mut text)?;
+        let text =
+            read_entry_string_capped(&mut entry, "manifest.json", MAX_BACKUP_METADATA_BYTES)?;
         serde_json::from_str(&text)
             .map_err(|err| AppError::BadRequest(format!("invalid manifest.json: {err}")))?
     };
@@ -1011,6 +1032,8 @@ fn restore_full_blocking(
         ));
     }
 
+    let mut extracted_bytes: u64 = 0;
+
     // Extract db/manager.db into a temp file first and verify it opens & migrates cleanly.
     let tmp_db_path = paths
         .backups_dir
@@ -1020,12 +1043,18 @@ fn restore_full_blocking(
             AppError::BadRequest("full backup archive is missing db/manager.db".to_string())
         })?;
         let mut out = File::create(&tmp_db_path)?;
-        std::io::copy(&mut entry, &mut out)?;
+        copy_entry_capped(
+            &mut entry,
+            &mut out,
+            "db/manager.db",
+            &mut extracted_bytes,
+            MAX_BACKUP_EXTRACTED_BYTES,
+        )?;
         out.flush()?;
         Ok(())
     })();
     if let Err(err) = extract_db_res {
-        let _ = fs::remove_file(&tmp_db_path);
+        remove_sqlite_temp_files(&tmp_db_path);
         return Err(err);
     }
 
@@ -1071,7 +1100,13 @@ fn restore_full_blocking(
                 .join(format!(".restore-stage-{}", Uuid::new_v4()));
             fs::create_dir_all(&stage_dir)?;
             staged_dirs.push((stage_dir.clone(), dest_dir));
-            extract_profile_subtree(archive, &profile.id, &stage_dir)?;
+            extract_profile_subtree(
+                archive,
+                &profile.id,
+                &stage_dir,
+                &mut extracted_bytes,
+                MAX_BACKUP_EXTRACTED_BYTES,
+            )?;
         }
         Ok(())
     })();
@@ -1224,63 +1259,148 @@ fn restore_merge_blocking(
     current_os: OsTarget,
     cross_os_migration: bool,
 ) -> AppResult<serde_json::Value> {
-    let bundle = load_export_bundle_from_archive(archive, paths)?;
+    let mut extracted_bytes: u64 = 0;
+    let bundle = load_export_bundle_from_archive(archive, paths, &mut extracted_bytes)?;
 
-    // Merge proxies without overwriting existing records.
+    // Validate every profile ID in the bundle upfront before mutating DB or filesystem.
+    for profile in &bundle.profiles {
+        validate_safe_profile_id(&profile.id)?;
+    }
+
+    // Plan new IDs and stage all profile directory extractions BEFORE touching live DB or profile dirs.
+    struct PlannedMergeProfile {
+        old_id: String,
+        profile: Profile,
+        stage_dir: PathBuf,
+        dest_dir: PathBuf,
+    }
+
+    let mut planned_profiles: Vec<PlannedMergeProfile> = Vec::with_capacity(bundle.profiles.len());
+    let mut claimed_ids: HashSet<String> = HashSet::new();
+    let stage_res = (|| -> AppResult<()> {
+        for mut profile in bundle.profiles {
+            let old_id = profile.id.clone();
+            let existing_in_db = db.get_profile(&old_id)?.is_some();
+            let candidate_rel = format!("profiles/{old_id}");
+            let candidate_dir = resolve_profile_dir_strict(paths, &candidate_rel)?;
+            let new_id =
+                if existing_in_db || candidate_dir.exists() || claimed_ids.contains(&old_id) {
+                    Uuid::new_v4().to_string()
+                } else {
+                    old_id.clone()
+                };
+            claimed_ids.insert(new_id.clone());
+
+            profile.id = new_id.clone();
+            profile.user_data_rel_path = format!("profiles/{new_id}");
+            profile.updated_at = now_rfc3339();
+
+            let dest_dir = resolve_profile_dir_strict(paths, &profile.user_data_rel_path)?;
+            let stage_dir = paths
+                .profiles_dir
+                .join(format!(".restore-stage-{}", Uuid::new_v4()));
+            fs::create_dir_all(&stage_dir)?;
+            planned_profiles.push(PlannedMergeProfile {
+                old_id: old_id.clone(),
+                profile,
+                stage_dir: stage_dir.clone(),
+                dest_dir,
+            });
+            extract_profile_subtree(
+                archive,
+                &old_id,
+                &stage_dir,
+                &mut extracted_bytes,
+                MAX_BACKUP_EXTRACTED_BYTES,
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        for item in &planned_profiles {
+            let _ = fs::remove_dir_all(&item.stage_dir);
+        }
+        return Err(err);
+    }
+
+    // Merge proxies without overwriting existing records. Reuse an existing proxy ID ONLY when
+    // protocol, host, port, username, and password all match identically.
     let mut proxy_id_map: HashMap<String, String> = HashMap::new();
     let mut restored_proxies = 0usize;
 
-    for mut proxy in bundle.proxies {
-        let old_id = proxy.id.clone();
-        match db.get_proxy(&old_id)? {
-            Some(existing) if existing.host == proxy.host && existing.port == proxy.port => {
-                proxy_id_map.insert(old_id, existing.id);
-            }
-            Some(_) => {
-                let new_id = Uuid::new_v4().to_string();
-                proxy.id = new_id.clone();
-                proxy.updated_at = now_rfc3339();
-                db.create_proxy(&proxy)?;
-                proxy_id_map.insert(old_id, new_id);
-                restored_proxies += 1;
-            }
-            None => {
-                db.create_proxy(&proxy)?;
-                proxy_id_map.insert(old_id.clone(), old_id);
-                restored_proxies += 1;
+    let proxy_res = (|| -> AppResult<()> {
+        for mut proxy in bundle.proxies {
+            let old_id = proxy.id.clone();
+            match db.get_proxy(&old_id)? {
+                Some(existing)
+                    if existing.protocol == proxy.protocol
+                        && existing.host == proxy.host
+                        && existing.port == proxy.port
+                        && existing.username == proxy.username
+                        && existing.password == proxy.password =>
+                {
+                    proxy_id_map.insert(old_id, existing.id);
+                }
+                Some(_) => {
+                    let new_id = Uuid::new_v4().to_string();
+                    proxy.id = new_id.clone();
+                    proxy.updated_at = now_rfc3339();
+                    db.create_proxy(&proxy)?;
+                    proxy_id_map.insert(old_id, new_id);
+                    restored_proxies += 1;
+                }
+                None => {
+                    db.create_proxy(&proxy)?;
+                    proxy_id_map.insert(old_id.clone(), old_id);
+                    restored_proxies += 1;
+                }
             }
         }
+        Ok(())
+    })();
+    if let Err(err) = proxy_res {
+        for item in &planned_profiles {
+            let _ = fs::remove_dir_all(&item.stage_dir);
+        }
+        return Err(err);
     }
 
-    // Merge profiles, generating fresh UUIDs on collision so existing profiles are NEVER overwritten.
+    // Commit staged profiles to DB and move staged directories into place.
     let mut profile_id_map: HashMap<String, String> = HashMap::new();
     let mut restored_profiles = 0usize;
     let mut cookies_imported = 0usize;
     let mut warnings: Vec<String> = Vec::new();
 
-    for mut profile in bundle.profiles {
-        let old_id = profile.id.clone();
-        let target_exists = db.get_profile(&old_id)?.is_some();
-        let new_id = if target_exists {
-            Uuid::new_v4().to_string()
-        } else {
-            old_id.clone()
-        };
+    for idx in 0..planned_profiles.len() {
+        let mut profile = planned_profiles[idx].profile.clone();
+        let old_id = planned_profiles[idx].old_id.clone();
+        let stage_dir = planned_profiles[idx].stage_dir.clone();
+        let dest_dir = planned_profiles[idx].dest_dir.clone();
 
-        profile.id = new_id.clone();
-        profile.user_data_rel_path = format!("profiles/{new_id}");
         profile.proxy_id = profile
             .proxy_id
             .as_ref()
             .and_then(|pid| proxy_id_map.get(pid).cloned());
-        profile.updated_at = now_rfc3339();
 
-        let dest_dir = paths.resolve_rel(&profile.user_data_rel_path)?;
-        fs::create_dir_all(&dest_dir)?;
-        extract_profile_subtree(archive, &old_id, &dest_dir)?;
+        if let Err(err) = db.create_profile(&profile) {
+            for rem in &planned_profiles[idx..] {
+                let _ = fs::remove_dir_all(&rem.stage_dir);
+            }
+            return Err(err);
+        }
 
-        db.create_profile(&profile)?;
-        profile_id_map.insert(old_id.clone(), new_id);
+        if let Some(parent) = dest_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Err(err) = fs::rename(&stage_dir, &dest_dir) {
+            let _ = db.delete_profile(&profile.id);
+            for rem in &planned_profiles[idx..] {
+                let _ = fs::remove_dir_all(&rem.stage_dir);
+            }
+            return Err(err.into());
+        }
+
+        profile_id_map.insert(old_id.clone(), profile.id.clone());
         restored_profiles += 1;
 
         if cross_os_migration && manifest.cross_os_cookies {
@@ -1324,10 +1444,14 @@ fn restore_merge_blocking(
 fn load_export_bundle_from_archive(
     archive: &mut ZipArchive<Cursor<Vec<u8>>>,
     paths: &AppPaths,
+    extracted_bytes: &mut u64,
 ) -> AppResult<ProfilesExportBundle> {
     if let Ok(mut entry) = archive.by_name("profiles_export.json") {
-        let mut text = String::new();
-        entry.read_to_string(&mut text)?;
+        let text = read_entry_string_capped(
+            &mut entry,
+            "profiles_export.json",
+            MAX_BACKUP_METADATA_BYTES,
+        )?;
         let bundle: ProfilesExportBundle = serde_json::from_str(&text)
             .map_err(|err| AppError::BadRequest(format!("invalid profiles_export.json: {err}")))?;
         return Ok(bundle);
@@ -1345,7 +1469,13 @@ fn load_export_bundle_from_archive(
             )
         })?;
         let mut out = File::create(&tmp_db_path)?;
-        std::io::copy(&mut entry, &mut out)?;
+        copy_entry_capped(
+            &mut entry,
+            &mut out,
+            "db/manager.db",
+            extracted_bytes,
+            MAX_BACKUP_EXTRACTED_BYTES,
+        )?;
         out.flush()?;
         let src_db = Database::open(&tmp_db_path)?;
         let bundle = ProfilesExportBundle {
@@ -1363,6 +1493,8 @@ fn extract_profile_subtree(
     archive: &mut ZipArchive<Cursor<Vec<u8>>>,
     source_profile_id: &str,
     dest_dir: &Path,
+    extracted_bytes: &mut u64,
+    max_total_bytes: u64,
 ) -> AppResult<()> {
     let prefix = format!("profiles/{source_profile_id}/");
     for idx in 0..archive.len() {
@@ -1385,7 +1517,13 @@ fn extract_profile_subtree(
             fs::create_dir_all(parent)?;
         }
         let mut out_file = File::create(&out_path)?;
-        std::io::copy(&mut entry, &mut out_file)?;
+        copy_entry_capped(
+            &mut entry,
+            &mut out_file,
+            &name,
+            extracted_bytes,
+            max_total_bytes,
+        )?;
     }
     Ok(())
 }
@@ -1398,11 +1536,49 @@ fn read_archive_cookies(
     let Ok(mut entry) = archive.by_name(&entry_name) else {
         return Ok(None);
     };
-    let mut text = String::new();
-    entry.read_to_string(&mut text)?;
+    let text = read_entry_string_capped(&mut entry, &entry_name, MAX_BACKUP_METADATA_BYTES)?;
     let cookies: Vec<CookieItem> = serde_json::from_str(&text)
         .map_err(|err| AppError::BadRequest(format!("invalid {entry_name}: {err}")))?;
     Ok(Some(cookies))
+}
+
+fn read_entry_string_capped<R: Read>(
+    reader: R,
+    entry_name: &str,
+    max_bytes: u64,
+) -> AppResult<String> {
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(AppError::BadRequest(format!(
+            "backup metadata entry '{entry_name}' exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        AppError::BadRequest(format!(
+            "backup metadata entry '{entry_name}' is not valid UTF-8: {err}"
+        ))
+    })
+}
+
+fn copy_entry_capped<R: Read, W: Write>(
+    reader: R,
+    writer: &mut W,
+    entry_name: &str,
+    extracted_total: &mut u64,
+    max_total_bytes: u64,
+) -> AppResult<u64> {
+    let remaining = max_total_bytes.saturating_sub(*extracted_total);
+    let mut limited = reader.take(remaining.saturating_add(1));
+    let copied = std::io::copy(&mut limited, writer)?;
+    if copied > remaining {
+        return Err(AppError::BadRequest(format!(
+            "backup extraction aborted at '{entry_name}': total extracted size exceeds maximum limit ({max_total_bytes} bytes)"
+        )));
+    }
+    *extracted_total = extracted_total.saturating_add(copied);
+    Ok(copied)
 }
 
 fn validate_safe_profile_id(profile_id: &str) -> AppResult<()> {
@@ -3375,5 +3551,208 @@ mod tests {
             leftover_stages.is_empty(),
             "staged restore dirs must be cleaned up on rollback: {leftover_stages:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn merge_restore_rejects_unsafe_nested_profile_id() {
+        let (_tmp, state) = init_test_state();
+
+        let mut evil_profile = make_profile(EngineType::Camoucat, "EvilNested", None);
+        evil_profile.id = "nested/evil".to_string();
+        evil_profile.user_data_rel_path = "profiles/nested/evil".to_string();
+
+        let zip_path = state.paths.backups_dir.join("nested-id.zip");
+        {
+            let file = File::create(&zip_path).expect("create zip");
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let manifest = BackupManifest {
+                schema_version: BACKUP_SCHEMA_VERSION,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                source_os: OsTarget::current_host(),
+                mode: BackupMode::Selected,
+                exclude_cache: true,
+                cross_os_cookies: false,
+                profile_ids: vec![evil_profile.id.clone()],
+                db_included: false,
+                created_at: now_rfc3339(),
+            };
+            zip.start_file("manifest.json", opts).expect("manifest");
+            zip.write_all(&serde_json::to_vec(&manifest).expect("json"))
+                .expect("w");
+            let bundle = ProfilesExportBundle {
+                profiles: vec![evil_profile],
+                proxies: Vec::new(),
+            };
+            zip.start_file("profiles_export.json", opts)
+                .expect("bundle");
+            zip.write_all(&serde_json::to_vec(&bundle).expect("json"))
+                .expect("w");
+            zip.start_file("profiles/nested/evil/prefs.js", opts)
+                .expect("prefs");
+            zip.write_all(b"evil").expect("w");
+            zip.finish().expect("finish");
+        }
+
+        let err = restore_backup(
+            &state,
+            &RestoreBackupReq {
+                filename: "nested-id.zip".to_string(),
+                mode: RestoreMode::Merge,
+                password: None,
+                confirm: true,
+            },
+        )
+        .await;
+        assert!(
+            matches!(err, Err(AppError::BadRequest(_))),
+            "expected BadRequest for nested profile ID, got: {err:?}"
+        );
+        assert!(state.db.list_profiles(None).expect("list").is_empty());
+        assert!(!state.paths.profiles_dir.join("nested").exists());
+    }
+
+    #[tokio::test]
+    async fn merge_restore_does_not_alias_proxy_with_different_protocol_or_auth() {
+        let (_tmp, state) = init_test_state();
+
+        // Live DB has an unauthenticated HTTP proxy on 127.0.0.1:9111 with id "px-shared".
+        let mut live_proxy = make_proxy();
+        live_proxy.id = "px-shared".to_string();
+        live_proxy.protocol = ProxyProtocol::Http;
+        live_proxy.host = "127.0.0.1".to_string();
+        live_proxy.port = 9111;
+        live_proxy.username = None;
+        live_proxy.password = None;
+        state
+            .db
+            .create_proxy(&live_proxy)
+            .expect("create live proxy");
+
+        // Backup has same id + host:port, but SOCKS5 with credentials.
+        let mut backup_proxy = live_proxy.clone();
+        backup_proxy.protocol = ProxyProtocol::Socks5;
+        backup_proxy.username = Some("diffuser".to_string());
+        backup_proxy.password = Some("diffpass".to_string());
+
+        let backup_profile = make_profile(
+            EngineType::Chromium,
+            "MergedWithSocks",
+            Some(backup_proxy.id.clone()),
+        );
+
+        let zip_path = state.paths.backups_dir.join("proxy-collision.zip");
+        {
+            let file = File::create(&zip_path).expect("create zip");
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let manifest = BackupManifest {
+                schema_version: BACKUP_SCHEMA_VERSION,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                source_os: OsTarget::current_host(),
+                mode: BackupMode::Selected,
+                exclude_cache: true,
+                cross_os_cookies: false,
+                profile_ids: vec![backup_profile.id.clone()],
+                db_included: false,
+                created_at: now_rfc3339(),
+            };
+            zip.start_file("manifest.json", opts).expect("manifest");
+            zip.write_all(&serde_json::to_vec(&manifest).expect("json"))
+                .expect("w");
+            let bundle = ProfilesExportBundle {
+                profiles: vec![backup_profile.clone()],
+                proxies: vec![backup_proxy],
+            };
+            zip.start_file("profiles_export.json", opts)
+                .expect("bundle");
+            zip.write_all(&serde_json::to_vec(&bundle).expect("json"))
+                .expect("w");
+            zip.finish().expect("finish");
+        }
+
+        let res = restore_backup(
+            &state,
+            &RestoreBackupReq {
+                filename: "proxy-collision.zip".to_string(),
+                mode: RestoreMode::Merge,
+                password: None,
+                confirm: true,
+            },
+        )
+        .await
+        .expect("merge restore");
+        assert_eq!(res["restored_proxies"], 1);
+        assert_eq!(res["restored_profiles"], 1);
+
+        let proxies = state.db.list_proxies().expect("list proxies");
+        assert_eq!(proxies.len(), 2);
+
+        let restored = state
+            .db
+            .get_profile_required(&backup_profile.id)
+            .expect("get restored profile");
+        let attached_pid = restored.proxy_id.expect("attached proxy_id");
+        assert_ne!(
+            attached_pid, "px-shared",
+            "restored profile must NOT silently alias unauthenticated HTTP proxy"
+        );
+        let attached_proxy = state
+            .db
+            .get_proxy(&attached_pid)
+            .expect("get attached")
+            .expect("exists");
+        assert_eq!(attached_proxy.protocol, ProxyProtocol::Socks5);
+        assert_eq!(attached_proxy.username.as_deref(), Some("diffuser"));
+        assert_eq!(attached_proxy.password.as_deref(), Some("diffpass"));
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_oversized_metadata_and_extraction_overflow() {
+        let (_tmp, state) = init_test_state();
+
+        // 1. Build a small deflated zip whose manifest.json expands to > 16 MiB (zip-bomb metadata).
+        let zip_path = state.paths.backups_dir.join("meta-bomb.zip");
+        {
+            let file = File::create(&zip_path).expect("create zip");
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("manifest.json", opts).expect("manifest");
+            // 18 MiB of spaces followed by valid JSON would compress to ~20 KB.
+            let chunk = vec![b' '; 1024 * 1024];
+            for _ in 0..18 {
+                zip.write_all(&chunk).expect("write padding");
+            }
+            zip.write_all(b"{}").expect("write json");
+            zip.finish().expect("finish");
+        }
+
+        let err = restore_backup(
+            &state,
+            &RestoreBackupReq {
+                filename: "meta-bomb.zip".to_string(),
+                mode: RestoreMode::Merge,
+                password: None,
+                confirm: true,
+            },
+        )
+        .await;
+        assert!(
+            matches!(err, Err(AppError::BadRequest(ref msg)) if msg.contains("exceeds maximum")),
+            "expected BadRequest for oversized manifest.json, got: {err:?}"
+        );
+
+        // 2. Directly verify copy_entry_capped rejects cumulative decompression overflow.
+        let mut total = 900u64;
+        let data = vec![b'A'; 200];
+        let mut sink = Vec::new();
+        let cap_err = copy_entry_capped(
+            Cursor::new(&data),
+            &mut sink,
+            "profiles/p1/big.bin",
+            &mut total,
+            1024,
+        );
+        assert!(matches!(cap_err, Err(AppError::BadRequest(_))));
     }
 }

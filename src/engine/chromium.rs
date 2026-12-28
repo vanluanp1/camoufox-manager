@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::{validate_extra_args, validate_start_url};
 use crate::error::AppResult;
-use crate::models::EngineType;
+use crate::models::{EngineType, OsTarget};
 use crate::{BrowserEngine, LaunchContext, LaunchSpec};
 
 /// Chromium cache directories safely excluded during backup when `exclude_cache == true`.
@@ -107,6 +107,8 @@ impl BrowserEngine for ChromiumEngine {
             args.push(format!("--class={}", ctx.window_class));
         }
 
+        let mut effective_lang = String::new();
+
         // Fingerprint-chromium native C++ CLI switches.
         if let Some(chrom) = &fp.chromium {
             args.push(format!("--fingerprint={}", chrom.seed));
@@ -117,12 +119,12 @@ impl BrowserEngine for ChromiumEngine {
             };
             args.push(format!("--fingerprint-platform={platform}"));
 
-            if !chrom.platform_version.trim().is_empty() {
-                args.push(format!(
-                    "--fingerprint-platform-version={}",
-                    chrom.platform_version.trim()
-                ));
-            }
+            let plat_ver = if chrom.platform_version.trim().is_empty() {
+                default_platform_version(fp.os)
+            } else {
+                chrom.platform_version.trim()
+            };
+            args.push(format!("--fingerprint-platform-version={plat_ver}"));
 
             let brand = if chrom.brand.trim().is_empty() {
                 "Chrome"
@@ -145,17 +147,35 @@ impl BrowserEngine for ChromiumEngine {
             };
             args.push(format!("--fingerprint-hardware-concurrency={hw}"));
 
+            if fp.device_memory > 0 {
+                args.push(format!("--fingerprint-memory={}", fp.device_memory));
+            }
+
             let lang = if chrom.lang.trim().is_empty() {
                 fp.locale.trim()
             } else {
                 chrom.lang.trim()
             };
             if !lang.is_empty() {
+                effective_lang = lang.to_string();
                 args.push(format!("--lang={lang}"));
             }
 
-            if !chrom.accept_lang.trim().is_empty() {
-                args.push(format!("--accept-lang={}", chrom.accept_lang.trim()));
+            let accept_lang = {
+                let cleaned = sanitize_chromium_accept_lang(&chrom.accept_lang);
+                if !cleaned.is_empty() {
+                    cleaned
+                } else {
+                    let from_langs = sanitize_chromium_accept_lang(&fp.languages.join(","));
+                    if !from_langs.is_empty() {
+                        from_langs
+                    } else {
+                        sanitize_chromium_accept_lang(lang)
+                    }
+                }
+            };
+            if !accept_lang.is_empty() {
+                args.push(format!("--accept-lang={accept_lang}"));
             }
 
             let tz = if chrom.timezone.trim().is_empty() {
@@ -180,6 +200,10 @@ impl BrowserEngine for ChromiumEngine {
                 deterministic_seed(&ctx.profile.id)
             ));
             args.push(format!("--fingerprint-platform={}", fp.os.as_str()));
+            args.push(format!(
+                "--fingerprint-platform-version={}",
+                default_platform_version(fp.os)
+            ));
             args.push("--fingerprint-brand=Chrome".to_string());
             if fp.browser_major_version > 0 {
                 args.push(format!(
@@ -191,25 +215,53 @@ impl BrowserEngine for ChromiumEngine {
                 "--fingerprint-hardware-concurrency={}",
                 fp.hardware_concurrency.max(2)
             ));
+            if fp.device_memory > 0 {
+                args.push(format!("--fingerprint-memory={}", fp.device_memory));
+            }
             if !fp.locale.trim().is_empty() {
-                args.push(format!("--lang={}", fp.locale.trim()));
+                effective_lang = fp.locale.trim().to_string();
+                args.push(format!("--lang={effective_lang}"));
+            }
+            let accept_lang = {
+                let from_langs = sanitize_chromium_accept_lang(&fp.languages.join(","));
+                if !from_langs.is_empty() {
+                    from_langs
+                } else {
+                    sanitize_chromium_accept_lang(&effective_lang)
+                }
+            };
+            if !accept_lang.is_empty() {
+                args.push(format!("--accept-lang={accept_lang}"));
             }
             if !fp.timezone.trim().is_empty() {
                 args.push(format!("--timezone={}", fp.timezone.trim()));
             }
         }
 
-        if fp.screen_width > 0 && fp.screen_height > 0 {
-            args.push(format!(
-                "--window-size={},{}",
-                fp.screen_width, fp.screen_height
-            ));
+        // Clamp initial window size so window.outerWidth/outerHeight never exceed host/spoofed screen.
+        let avail_w = if fp.avail_width > 0 {
+            fp.avail_width
+        } else {
+            fp.screen_width
+        };
+        let avail_h = if fp.avail_height > 0 {
+            fp.avail_height
+        } else {
+            fp.screen_height
+        };
+        if avail_w > 0 && avail_h > 0 {
+            let win_w = avail_w.min(1280);
+            let win_h = avail_h.min(720);
+            args.push(format!("--window-size={win_w},{win_h}"));
         }
 
         // Local proxy relay + mandatory DNS and WebRTC leak prevention flags.
+        // Emit both `--webrtc-ip-handling-policy` (Chromium 150+) and legacy
+        // `--force-webrtc-ip-handling-policy` (Chromium 132-149) for full version coverage.
         if let Some(relay_port) = ctx.relay_port {
             args.push(format!("--proxy-server=http://127.0.0.1:{relay_port}"));
             args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string());
+            args.push("--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
             args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
         }
 
@@ -232,10 +284,19 @@ impl BrowserEngine for ChromiumEngine {
             }
         }
 
+        let mut env = HashMap::new();
+        #[cfg(target_os = "linux")]
+        if let Some(posix_locale) = bcp47_to_posix_utf8(&effective_lang) {
+            // Sync ICU/Intl locale on Linux so Intl.DateTimeFormat / NumberFormat / Date().toString()
+            // match `--lang` instead of leaking host LANG / LC_TIME.
+            env.insert("LANG".to_string(), posix_locale.clone());
+            env.insert("LC_ALL".to_string(), posix_locale);
+        }
+
         Ok(LaunchSpec {
             executable,
             args,
-            env: HashMap::new(),
+            env,
             working_dir,
         })
     }
@@ -252,6 +313,54 @@ fn deterministic_seed(profile_id: &str) -> u32 {
         hash = hash.wrapping_mul(16_777_619);
     }
     hash.max(1)
+}
+
+fn default_platform_version(os: OsTarget) -> &'static str {
+    match os {
+        OsTarget::Windows => "15.0.0",
+        OsTarget::Macos => "14.5.0",
+        OsTarget::Linux => "6.8.0",
+    }
+}
+
+/// Strip HTTP quality weights (`;q=0.9`) from `--accept-lang` values because Chromium expects
+/// plain comma-separated BCP47 language tags and automatically assigns `q=` weights itself.
+fn sanitize_chromium_accept_lang(raw: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for item in raw.split(',') {
+        let code = item.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if !seen.iter().any(|s| s.eq_ignore_ascii_case(code)) {
+            seen.push(code.to_string());
+        }
+    }
+    seen.join(",")
+}
+
+#[cfg(target_os = "linux")]
+fn bcp47_to_posix_utf8(lang: &str) -> Option<String> {
+    let base = lang
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() {
+        return None;
+    }
+    let normalized = base.replace('-', "_");
+    if !normalized
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(format!("{normalized}.UTF-8"))
 }
 
 #[cfg(test)]
@@ -315,10 +424,25 @@ mod tests {
             .args
             .contains(&"--fingerprint-hardware-concurrency=8".to_string()));
         assert!(spec.args.contains(&"--lang=en-US".to_string()));
+        assert!(spec.args.contains(&"--accept-lang=en-US,en".to_string()));
+        assert!(!spec.args.iter().any(|a| a.contains(";q=")));
+        assert!(spec.args.contains(&"--fingerprint-memory=8".to_string()));
         assert!(spec
             .args
             .contains(&"--timezone=America/New_York".to_string()));
-        assert!(spec.args.contains(&"--window-size=1920,1080".to_string()));
+        assert!(spec.args.contains(&"--window-size=1280,720".to_string()));
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                spec.env.get("LANG").map(String::as_str),
+                Some("en_US.UTF-8")
+            );
+            assert_eq!(
+                spec.env.get("LC_ALL").map(String::as_str),
+                Some("en_US.UTF-8")
+            );
+        }
 
         assert!(!spec.args.iter().any(|arg| arg.contains("remote-debugging")));
         assert!(!spec.args.iter().any(|arg| arg.contains("proxy-server")));
@@ -350,6 +474,9 @@ mod tests {
         assert!(spec
             .args
             .contains(&"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string()));
+        assert!(spec
+            .args
+            .contains(&"--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()));
         assert!(spec
             .args
             .contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()));
@@ -414,6 +541,8 @@ mod tests {
             "--no-proxy-server",
             "--proxy-server=http://1.2.3.4:8080",
             "--host-resolver-rules=MAP * 1.2.3.4",
+            "--webrtc-ip-handling-policy=default",
+            "--disable-non-proxied-udp",
         ] {
             let mut ctx = sample_context(None, Some(41234));
             ctx.profile
@@ -428,5 +557,54 @@ mod tests {
                 "stored chrom.extra_args={bad_flag} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn sanitizes_legacy_accept_lang_clamps_window_and_syncs_linux_locale() {
+        let engine = ChromiumEngine;
+        let mut ctx = sample_context(None, None);
+        ctx.profile.fingerprint.screen_width = 2560;
+        ctx.profile.fingerprint.screen_height = 1440;
+        ctx.profile.fingerprint.avail_width = 2560;
+        ctx.profile.fingerprint.avail_height = 1400;
+        ctx.profile.fingerprint.device_memory = 16;
+        if let Some(chrom) = ctx.profile.fingerprint.chromium.as_mut() {
+            chrom.lang = "en-GB".to_string();
+            chrom.accept_lang = "en-GB,en;q=0.9,en-US;q=0.8".to_string();
+        }
+
+        let spec = engine.build_launch_spec(&ctx).expect("build spec");
+        assert!(spec
+            .args
+            .contains(&"--accept-lang=en-GB,en,en-US".to_string()));
+        assert!(spec.args.contains(&"--window-size=1280,720".to_string()));
+        assert!(spec.args.contains(&"--fingerprint-memory=16".to_string()));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                spec.env.get("LANG").map(String::as_str),
+                Some("en_GB.UTF-8")
+            );
+            assert_eq!(
+                spec.env.get("LC_ALL").map(String::as_str),
+                Some("en_GB.UTF-8")
+            );
+        }
+
+        // Fallback branch (`chromium: None`) must still emit platform-version, memory, and accept-lang.
+        let mut fallback_ctx = sample_context(None, None);
+        fallback_ctx.profile.fingerprint.chromium = None;
+        fallback_ctx.profile.fingerprint.avail_width = 1024;
+        fallback_ctx.profile.fingerprint.avail_height = 600;
+        fallback_ctx.profile.fingerprint.languages = vec!["de-DE".to_string(), "de".to_string()];
+        let fb_spec = engine
+            .build_launch_spec(&fallback_ctx)
+            .expect("fallback spec");
+        assert!(fb_spec
+            .args
+            .contains(&"--fingerprint-platform-version=15.0.0".to_string()));
+        assert!(fb_spec.args.contains(&"--accept-lang=de-DE,de".to_string()));
+        assert!(fb_spec.args.contains(&"--fingerprint-memory=8".to_string()));
+        assert!(fb_spec.args.contains(&"--window-size=1024,600".to_string()));
     }
 }

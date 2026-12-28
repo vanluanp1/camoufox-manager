@@ -32,6 +32,8 @@ const CAMOUCAT_REPO: &str = "daijro/camoucat";
 const CHROMIUM_REPO: &str = "adryfish/fingerprint-chromium";
 const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_RETAINED_CORE_TASKS: usize = 64;
 const PROGRESS_UPDATE_BYTES: u64 = 256 * 1024;
 const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -268,20 +270,30 @@ fn discover_managed_engine_cores(state: &AppState, engine: EngineType) -> AppRes
         return Ok(0);
     };
 
-    for entry in entries.flatten() {
-        let ver_dir = entry.path();
-        if !ver_dir.is_dir() {
-            continue;
-        }
-        let dir_name = entry.file_name().to_string_lossy().into_owned();
-        if dir_name.starts_with('.')
-            || dir_name.ends_with(".tmp")
-            || dir_name.ends_with(".download")
-            || dir_name.ends_with(".old")
-        {
-            continue;
-        }
+    let mut version_dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let ver_dir = entry.path();
+            if !ver_dir.is_dir() {
+                return None;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if dir_name.starts_with('.')
+                || dir_name.ends_with(".tmp")
+                || dir_name.ends_with(".download")
+                || dir_name.ends_with(".old")
+            {
+                return None;
+            }
+            Some((dir_name, ver_dir))
+        })
+        .collect();
 
+    // Sort deterministically by version order (never arbitrary `fs::read_dir` inode order)
+    // so the highest installed version is consistently selected when no active core is set.
+    version_dirs.sort_by(|a, b| compare_version_strings(&a.0, &b.0));
+
+    for (dir_name, ver_dir) in version_dirs {
         let binary = engine_impl.binary_path(&ver_dir);
         if !binary.is_file() {
             continue;
@@ -1067,6 +1079,7 @@ pub async fn start_install_core(state: Arc<AppState>, req: InstallCoreReq) -> Ap
             )));
         }
         tasks.insert(task_id.clone(), initial_status);
+        prune_finished_core_tasks(&mut tasks, MAX_RETAINED_CORE_TASKS);
     }
 
     let task_id_bg = task_id.clone();
@@ -1094,9 +1107,48 @@ where
     F: FnOnce(&mut CoreTaskStatus),
 {
     let mut tasks = state.core_tasks.write().await;
-    if let Some(entry) = tasks.get_mut(task_id) {
+    let finished = if let Some(entry) = tasks.get_mut(task_id) {
         mutate(entry);
         entry.updated_at = now_rfc3339();
+        matches!(
+            entry.state,
+            CoreTaskState::Completed | CoreTaskState::Failed
+        )
+    } else {
+        false
+    };
+    if finished {
+        prune_finished_core_tasks(&mut tasks, MAX_RETAINED_CORE_TASKS);
+    }
+}
+
+fn prune_finished_core_tasks(
+    tasks: &mut std::collections::HashMap<String, CoreTaskStatus>,
+    max_retained: usize,
+) {
+    if tasks.len() <= max_retained {
+        return;
+    }
+    let excess = tasks.len() - max_retained;
+    let mut finished_ids: Vec<(String, String, String)> = tasks
+        .iter()
+        .filter(|(_, status)| {
+            matches!(
+                status.state,
+                CoreTaskState::Completed | CoreTaskState::Failed
+            )
+        })
+        .map(|(id, status)| {
+            (
+                status.updated_at.clone(),
+                status.started_at.clone(),
+                id.clone(),
+            )
+        })
+        .collect();
+    finished_ids.sort();
+    for (_, _, id) in finished_ids.into_iter().take(excess) {
+        tasks.remove(&id);
     }
 }
 
@@ -1161,55 +1213,15 @@ async fn run_install_core_task(
     let data_dir = state.paths.data_dir.clone();
 
     let (binary_rel_path, rel_path, archive_size) = tokio::task::spawn_blocking(move || {
-        let archive_size = fs::metadata(&dl_for_extract).map(|m| m.len()).unwrap_or(0);
-        if tmp_for_extract.exists() {
-            fs::remove_dir_all(&tmp_for_extract)?;
-        }
-        fs::create_dir_all(&tmp_for_extract)?;
-
-        extract_archive_safe(&dl_for_extract, &asset_name, &tmp_for_extract)?;
-        flatten_single_wrapper_dir(&tmp_for_extract)?;
-
-        let engine_impl = engine_for(engine);
-        let binary_in_tmp = engine_impl.binary_path(&tmp_for_extract);
-        if !binary_in_tmp.is_file() {
-            let _ = fs::remove_dir_all(&tmp_for_extract);
-            return Err(AppError::Internal(format!(
-                "extracted archive `{asset_name}` did not contain a valid {engine} executable"
-            )));
-        }
-
-        ensure_executable_perms(&binary_in_tmp)?;
-
-        // Atomic promotion into versioned sibling directory (never overwrite live binaries in place).
-        if final_for_extract.exists() {
-            let old_backup = sibling_old_dir(&final_for_extract);
-            if old_backup.exists() {
-                let _ = fs::remove_dir_all(&old_backup);
-            }
-            fs::rename(&final_for_extract, &old_backup)?;
-            if let Err(err) = fs::rename(&tmp_for_extract, &final_for_extract) {
-                let _ = fs::rename(&old_backup, &final_for_extract);
-                return Err(AppError::Io(err));
-            }
-            let _ = fs::remove_dir_all(&old_backup);
-        } else {
-            fs::rename(&tmp_for_extract, &final_for_extract)?;
-        }
-
-        let _ = fs::remove_file(&dl_for_extract);
-
-        let final_binary = engine_impl.binary_path(&final_for_extract);
-        let rel_path = final_for_extract
-            .strip_prefix(&data_dir)
-            .map(path_to_forward_slashes)
-            .unwrap_or_else(|_| format!("cores/{}/{safe_ver}", engine.as_str()));
-        let binary_rel_path = final_binary
-            .strip_prefix(&data_dir)
-            .map(path_to_forward_slashes)
-            .unwrap_or_else(|_| format!("{rel_path}/{}", engine.as_str()));
-
-        Ok::<(String, String, u64), AppError>((binary_rel_path, rel_path, archive_size))
+        extract_and_promote_core(
+            engine,
+            &safe_ver,
+            &asset_name,
+            &dl_for_extract,
+            &tmp_for_extract,
+            &final_for_extract,
+            &data_dir,
+        )
     })
     .await
     .map_err(|err| AppError::Internal(format!("extract task join error: {err}")))??;
@@ -1278,14 +1290,110 @@ async fn run_install_core_task(
     Ok(())
 }
 
+fn extract_and_promote_core(
+    engine: EngineType,
+    safe_ver: &str,
+    asset_name: &str,
+    dl_for_extract: &Path,
+    tmp_for_extract: &Path,
+    final_for_extract: &Path,
+    data_dir: &Path,
+) -> AppResult<(String, String, u64)> {
+    let archive_size = fs::metadata(dl_for_extract).map(|m| m.len()).unwrap_or(0);
+    if tmp_for_extract.exists() {
+        fs::remove_dir_all(tmp_for_extract)?;
+    }
+    fs::create_dir_all(tmp_for_extract)?;
+
+    // Extract & validate the archive. On any failure, clean up both `.tmp` and the corrupt
+    // `.download` archive so retries never hit HTTP 416 on a corrupt same-size file.
+    let extract_res: AppResult<()> = (|| {
+        extract_archive_safe(dl_for_extract, asset_name, tmp_for_extract)?;
+        flatten_single_wrapper_dir(tmp_for_extract)?;
+
+        let engine_impl = engine_for(engine);
+        let binary_in_tmp = engine_impl.binary_path(tmp_for_extract);
+        if !binary_in_tmp.is_file() {
+            return Err(AppError::Internal(format!(
+                "extracted archive `{asset_name}` did not contain a valid {engine} executable"
+            )));
+        }
+
+        ensure_executable_perms(&binary_in_tmp)?;
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(tmp_for_extract);
+        let _ = fs::remove_file(dl_for_extract);
+        return Err(err);
+    }
+
+    // Atomic promotion into versioned sibling directory (never overwrite live binaries in place).
+    let promote_res: AppResult<()> = if final_for_extract.exists() {
+        let old_backup = sibling_old_dir(final_for_extract);
+        if old_backup.exists() {
+            let _ = fs::remove_dir_all(&old_backup);
+        }
+        fs::rename(final_for_extract, &old_backup)?;
+        if let Err(err) = fs::rename(tmp_for_extract, final_for_extract) {
+            let _ = fs::rename(&old_backup, final_for_extract);
+            Err(AppError::Io(err))
+        } else {
+            let _ = fs::remove_dir_all(&old_backup);
+            Ok(())
+        }
+    } else {
+        fs::rename(tmp_for_extract, final_for_extract).map_err(AppError::Io)
+    };
+
+    if let Err(err) = promote_res {
+        let _ = fs::remove_dir_all(tmp_for_extract);
+        return Err(err);
+    }
+
+    let _ = fs::remove_file(dl_for_extract);
+
+    let engine_impl = engine_for(engine);
+    let final_binary = engine_impl.binary_path(final_for_extract);
+    let rel_path = final_for_extract
+        .strip_prefix(data_dir)
+        .map(path_to_forward_slashes)
+        .unwrap_or_else(|_| format!("cores/{}/{safe_ver}", engine.as_str()));
+    let binary_rel_path = final_binary
+        .strip_prefix(data_dir)
+        .map(path_to_forward_slashes)
+        .unwrap_or_else(|_| format!("{rel_path}/{}", engine.as_str()));
+
+    Ok((binary_rel_path, rel_path, archive_size))
+}
+
 async fn download_with_resume(
     state: &AppState,
     task_id: &str,
     release: &RemoteReleaseInfo,
     dest_path: &Path,
 ) -> AppResult<()> {
+    download_with_resume_timeout(
+        state,
+        task_id,
+        release,
+        dest_path,
+        DOWNLOAD_CHUNK_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn download_with_resume_timeout(
+    state: &AppState,
+    task_id: &str,
+    release: &RemoteReleaseInfo,
+    dest_path: &Path,
+    chunk_timeout: Duration,
+) -> AppResult<()> {
     let client = Client::builder()
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(chunk_timeout)
         .user_agent(concat!("camoufox-manager/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
@@ -1295,7 +1403,15 @@ async fn download_with_resume(
         if existing_len > 0 {
             req = req.header(RANGE, format!("bytes={existing_len}-"));
         }
-        req.send().await?
+        tokio::time::timeout(chunk_timeout, req.send())
+            .await
+            .map_err(|_| {
+                AppError::Internal(format!(
+                    "download response timed out for {} after {}s",
+                    release.asset_name,
+                    chunk_timeout.as_secs()
+                ))
+            })??
     };
     let mut status = resp.status();
 
@@ -1318,7 +1434,15 @@ async fn download_with_resume(
         );
         let _ = fs::remove_file(dest_path);
         existing_len = 0;
-        resp = client.get(&release.download_url).send().await?;
+        resp = tokio::time::timeout(chunk_timeout, client.get(&release.download_url).send())
+            .await
+            .map_err(|_| {
+                AppError::Internal(format!(
+                    "download retry timed out for {} after {}s",
+                    release.asset_name,
+                    chunk_timeout.as_secs()
+                ))
+            })??;
         status = resp.status();
     }
 
@@ -1355,7 +1479,19 @@ async fn download_with_resume(
     let mut last_report_bytes = downloaded;
     let mut last_report_time = Instant::now();
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let next_chunk = tokio::time::timeout(chunk_timeout, stream.next())
+            .await
+            .map_err(|_| {
+                AppError::Internal(format!(
+                    "download stalled for {} (no data for {}s)",
+                    release.asset_name,
+                    chunk_timeout.as_secs()
+                ))
+            })?;
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         let chunk = chunk_res?;
         file.write_all(&chunk).await?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
@@ -1873,6 +2009,62 @@ fn path_to_forward_slashes(path: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Deterministic natural version comparator (handles numeric segments like `136.0.9.0 < 136.0.10.0`
+/// and prerelease suffixes like `159.0-beta.9 < 159.0-beta.48 < 159.0`).
+fn compare_version_strings(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    fn split_ver(s: &str) -> (&str, Option<&str>) {
+        let trimmed = s.trim().trim_start_matches(['v', 'V']);
+        match trimmed.split_once('-') {
+            Some((main, pre)) => (main, Some(pre)),
+            None => (trimmed, None),
+        }
+    }
+
+    fn cmp_dot_parts(left: &str, right: &str) -> Ordering {
+        let mut l_it = left.split(['.', '_']).filter(|p| !p.is_empty());
+        let mut r_it = right.split(['.', '_']).filter(|p| !p.is_empty());
+        loop {
+            match (l_it.next(), r_it.next()) {
+                (Some(lp), Some(rp)) => {
+                    let ord = match (lp.parse::<u64>(), rp.parse::<u64>()) {
+                        (Ok(ln), Ok(rn)) => ln.cmp(&rn),
+                        _ => lp.to_ascii_lowercase().cmp(&rp.to_ascii_lowercase()),
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                (Some(_), None) => return Ordering::Greater,
+                (None, Some(_)) => return Ordering::Less,
+                (None, None) => return Ordering::Equal,
+            }
+        }
+    }
+
+    let (a_main, a_pre) = split_ver(a);
+    let (b_main, b_pre) = split_ver(b);
+    let main_ord = cmp_dot_parts(a_main, b_main);
+    if main_ord != Ordering::Equal {
+        return main_ord;
+    }
+
+    match (a_pre, b_pre) {
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(ap), Some(bp)) => {
+            let pre_ord = cmp_dot_parts(ap, bp);
+            if pre_ord != Ordering::Equal {
+                pre_ord
+            } else {
+                a.cmp(b)
+            }
+        }
+        (None, None) => a.cmp(b),
+    }
 }
 
 #[cfg(test)]
@@ -2462,5 +2654,205 @@ mod tests {
             .expect("416 recovery download");
         assert_eq!(fs::read(&stale_dl).expect("read"), b"0123456789");
         server.await.expect("server ok");
+    }
+
+    #[tokio::test]
+    async fn download_with_resume_times_out_on_stalled_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (_tmp, state) = setup_state_with_mock_cache();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            // Send headers + 4 bytes of a promised 100-byte body, then stall without closing.
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nPART")
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let dl = state.paths.cores_dir.join("stalled.download");
+        let rel = RemoteReleaseInfo {
+            engine: EngineType::Chromium,
+            version: "136.0".to_string(),
+            tag_name: "v136.0".to_string(),
+            asset_name: "chromium-stall.zip".to_string(),
+            download_url: format!("http://127.0.0.1:{port}/chromium-stall.zip"),
+            size_bytes: 100,
+            sha256: None,
+            published_at: None,
+            prerelease: false,
+        };
+
+        let start = Instant::now();
+        let res = download_with_resume_timeout(
+            &state,
+            "stall-task",
+            &rel,
+            &dl,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "stalled stream must time out instead of hanging"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timeout must trigger promptly"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn failed_extraction_cleans_up_tmp_and_corrupt_download() {
+        let (_tmp, state) = setup_state_with_mock_cache();
+        let engine_dir = state.paths.cores_dir.join("chromium");
+        fs::create_dir_all(&engine_dir).expect("mkdir");
+
+        // 1. Corrupt zip file
+        let dl_corrupt = engine_dir.join("137.0.download");
+        let tmp_corrupt = engine_dir.join("137.0.tmp");
+        let final_corrupt = engine_dir.join("137.0");
+        fs::write(&dl_corrupt, b"not-a-valid-zip-payload").expect("write corrupt");
+
+        let err = extract_and_promote_core(
+            EngineType::Chromium,
+            "137.0",
+            "chromium-137.0-linux.zip",
+            &dl_corrupt,
+            &tmp_corrupt,
+            &final_corrupt,
+            &state.paths.data_dir,
+        );
+        assert!(err.is_err());
+        assert!(!tmp_corrupt.exists(), ".tmp dir must be removed on failure");
+        assert!(
+            !dl_corrupt.exists(),
+            "corrupt .download file must be removed on failure"
+        );
+
+        // 2. Valid zip lacking a browser executable
+        let dl_empty = engine_dir.join("138.0.download");
+        let tmp_empty = engine_dir.join("138.0.tmp");
+        let final_empty = engine_dir.join("138.0");
+        {
+            let f = File::create(&dl_empty).expect("create zip");
+            let mut w = zip::ZipWriter::new(f);
+            w.start_file("README.txt", SimpleFileOptions::default())
+                .expect("start");
+            w.write_all(b"no binary here").expect("write");
+            w.finish().expect("finish");
+        }
+        let err2 = extract_and_promote_core(
+            EngineType::Chromium,
+            "138.0",
+            "chromium-138.0-linux.zip",
+            &dl_empty,
+            &tmp_empty,
+            &final_empty,
+            &state.paths.data_dir,
+        );
+        assert!(err2.is_err());
+        assert!(
+            !tmp_empty.exists(),
+            ".tmp dir must be removed on validation failure"
+        );
+        assert!(
+            !dl_empty.exists(),
+            "invalid .download archive must be removed on validation failure"
+        );
+    }
+
+    #[test]
+    fn prune_finished_core_tasks_caps_map_and_preserves_active_tasks() {
+        let mut tasks = std::collections::HashMap::new();
+        for i in 0..70u32 {
+            let id = format!("done-{i:03}");
+            let ts = format!("2026-12-28T00:{:02}:{:02}Z", i / 60, i % 60);
+            tasks.insert(
+                id.clone(),
+                CoreTaskStatus {
+                    task_id: id,
+                    engine: EngineType::Chromium,
+                    version: format!("136.0.{i}"),
+                    state: CoreTaskState::Completed,
+                    downloaded_bytes: 10,
+                    total_bytes: Some(10),
+                    progress_pct: 100.0,
+                    message: "ok".to_string(),
+                    error: None,
+                    started_at: ts.clone(),
+                    updated_at: ts,
+                },
+            );
+        }
+        tasks.insert(
+            "active-0".to_string(),
+            CoreTaskStatus {
+                task_id: "active-0".to_string(),
+                engine: EngineType::Camoucat,
+                version: "159.0".to_string(),
+                state: CoreTaskState::Downloading,
+                downloaded_bytes: 1,
+                total_bytes: Some(10),
+                progress_pct: 10.0,
+                message: "dl".to_string(),
+                error: None,
+                started_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+        );
+
+        prune_finished_core_tasks(&mut tasks, MAX_RETAINED_CORE_TASKS);
+        assert_eq!(tasks.len(), MAX_RETAINED_CORE_TASKS);
+        assert!(
+            tasks.contains_key("active-0"),
+            "active task must never be evicted"
+        );
+        assert!(
+            !tasks.contains_key("done-000"),
+            "oldest finished task must be evicted"
+        );
+        assert!(
+            tasks.contains_key("done-069"),
+            "newest finished task must remain"
+        );
+    }
+
+    #[test]
+    fn discover_managed_cores_selects_highest_version_deterministically() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mut paths = AppPaths::from_root(tmp.path().join("app"));
+        paths.system_camoucat_cache = None;
+        paths.ensure_dirs().expect("ensure dirs");
+
+        #[cfg(windows)]
+        let chrom_bin = "chrome.exe";
+        #[cfg(not(windows))]
+        let chrom_bin = "chrome";
+
+        for ver in ["136.0.2.0", "136.0.10.0", "136.0.9.0"] {
+            let dir = paths.cores_dir.join("chromium").join(ver);
+            fs::create_dir_all(&dir).expect("mkdir");
+            fs::write(dir.join(chrom_bin), b"fake-chrome").expect("write bin");
+        }
+
+        let db = Database::open_in_memory().expect("db");
+        let state = AppState::from_parts(paths, db, "tok".to_string());
+        let found = discover_installed_cores(&state).expect("discover");
+        assert_eq!(found, 3);
+
+        let active = state
+            .db
+            .get_active_core(EngineType::Chromium)
+            .expect("get active")
+            .expect("active core");
+        assert_eq!(active.version, "136.0.10.0");
     }
 }

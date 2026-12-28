@@ -105,7 +105,10 @@ pub enum GuiEvent {
     ProfileStopped(String, Result<bool, String>),
     ProfileCloned(String, Result<ProfileView, String>),
     ProfileDeleted(String, Result<bool, String>),
-    BulkProfilesDone(Result<(ToastKind, String), String>),
+    BulkProfilesDone {
+        remove_selected_ids: Vec<String>,
+        result: Result<(ToastKind, String), String>,
+    },
     CookiesExported(String, Result<Vec<CookieItem>, String>),
     CookiesImported(String, Result<usize, String>),
     ProxiesAdded(Result<(ToastKind, String, bool), String>),
@@ -149,6 +152,7 @@ pub struct CamoufoxApp {
     pub(crate) bg_poll_inflight: bool,
     pub(crate) busy_profiles: HashSet<String>,
     pub(crate) cloning_profiles: HashSet<String>,
+    pub(crate) bulk_busy: bool,
     pub(crate) debug_prefs: HashMap<String, bool>,
     pub(crate) adding_proxies: bool,
     pub(crate) checking_proxies: bool,
@@ -156,6 +160,7 @@ pub struct CamoufoxApp {
     pub(crate) starting_core_installs: HashSet<EngineType>,
     pub(crate) activating_cores: HashSet<EngineType>,
     pub(crate) sync_busy: bool,
+    pub(crate) sync_broadcast_busy: bool,
     pub(crate) tiling_busy: bool,
     pub(crate) creating_backup: bool,
     pub(crate) restoring_backup: bool,
@@ -224,6 +229,7 @@ impl CamoufoxApp {
             bg_poll_inflight: false,
             busy_profiles: HashSet::new(),
             cloning_profiles: HashSet::new(),
+            bulk_busy: false,
             debug_prefs: HashMap::new(),
             adding_proxies: false,
             checking_proxies: false,
@@ -231,6 +237,7 @@ impl CamoufoxApp {
             starting_core_installs: HashSet::new(),
             activating_cores: HashSet::new(),
             sync_busy: false,
+            sync_broadcast_busy: false,
             tiling_busy: false,
             creating_backup: false,
             restoring_backup: false,
@@ -262,19 +269,29 @@ impl CamoufoxApp {
         app
     }
 
+    pub(crate) fn has_busy_modal(&self) -> bool {
+        has_busy_modal_state(&self.profiles_ui, self.restoring_backup)
+    }
+
     pub(crate) fn close_view_modals(&mut self) {
-        self.profiles_ui.editor = None;
-        self.profiles_ui.cookies_modal = None;
-        self.profiles_ui.bulk_assign_modal = None;
-        self.profiles_ui.delete_confirm = None;
-        self.proxies_ui.delete_confirm = None;
-        self.cores_ui.delete_confirm = None;
-        self.backup_ui.restore_modal = None;
-        self.backup_ui.delete_confirm_filename = None;
+        close_non_busy_modals(
+            &mut self.profiles_ui,
+            &mut self.proxies_ui,
+            &mut self.cores_ui,
+            &mut self.backup_ui,
+            self.restoring_backup,
+        );
     }
 
     pub(crate) fn switch_view(&mut self, ctx: &egui::Context, view: NavView) {
         if self.active_view != view {
+            if self.has_busy_modal() {
+                self.push_toast(
+                    ToastKind::Warning,
+                    "Đang xử lý tác vụ trong hộp thoại, vui lòng chờ hoàn tất.",
+                );
+                return;
+            }
             self.close_view_modals();
             self.active_view = view;
             self.spawn_refresh_view(ctx, view);
@@ -486,11 +503,13 @@ impl CamoufoxApp {
             match ev {
                 GuiEvent::ProfilesLoaded(Ok(list)) => {
                     self.bg_poll_inflight = false;
-                    let valid_ids: HashSet<&str> =
-                        list.iter().map(|p| p.profile.id.as_str()).collect();
-                    self.profiles_ui
-                        .selected_ids
-                        .retain(|id| valid_ids.contains(id.as_str()));
+                    prune_profile_selections_and_modals(
+                        &list,
+                        &mut self.profiles_ui,
+                        &mut self.backup_ui,
+                        &mut self.sync_ui,
+                        &mut self.debug_prefs,
+                    );
                     self.profiles = list;
                 }
                 GuiEvent::ProfilesLoaded(Err(err)) => {
@@ -750,7 +769,15 @@ impl CamoufoxApp {
                 }
 
                 GuiEvent::ProfileDeleted(id, Ok(_)) => {
-                    self.profiles_ui.selected_ids.remove(&id);
+                    self.busy_profiles.remove(&id);
+                    self.cloning_profiles.remove(&id);
+                    cleanup_deleted_profile_state(
+                        &id,
+                        &mut self.profiles_ui,
+                        &mut self.backup_ui,
+                        &mut self.sync_ui,
+                        &mut self.debug_prefs,
+                    );
                     self.push_toast(ToastKind::Success, "Đã xóa profile.");
                     self.spawn_refresh_profiles(ctx);
                 }
@@ -758,12 +785,28 @@ impl CamoufoxApp {
                     self.push_toast(ToastKind::Error, format!("Lỗi xóa profile: {err}"));
                 }
 
-                GuiEvent::BulkProfilesDone(Ok((kind, msg))) => {
-                    self.profiles_ui.selected_ids.clear();
+                GuiEvent::BulkProfilesDone {
+                    remove_selected_ids,
+                    result: Ok((kind, msg)),
+                } => {
+                    self.bulk_busy = false;
+                    for id in &remove_selected_ids {
+                        cleanup_deleted_profile_state(
+                            id,
+                            &mut self.profiles_ui,
+                            &mut self.backup_ui,
+                            &mut self.sync_ui,
+                            &mut self.debug_prefs,
+                        );
+                    }
                     self.push_toast(kind, msg);
                     self.spawn_refresh_profiles(ctx);
                 }
-                GuiEvent::BulkProfilesDone(Err(err)) => {
+                GuiEvent::BulkProfilesDone {
+                    remove_selected_ids: _,
+                    result: Err(err),
+                } => {
+                    self.bulk_busy = false;
                     self.push_toast(ToastKind::Error, format!("Thao tác hàng loạt lỗi: {err}"));
                     self.spawn_refresh_profiles(ctx);
                 }
@@ -892,9 +935,11 @@ impl CamoufoxApp {
                 }
 
                 GuiEvent::SyncBroadcastDone(Ok(msg)) => {
+                    self.sync_broadcast_busy = false;
                     self.push_toast(ToastKind::Success, msg);
                 }
                 GuiEvent::SyncBroadcastDone(Err(err)) => {
+                    self.sync_broadcast_busy = false;
                     self.push_toast(ToastKind::Error, format!("Broadcast lỗi: {err}"));
                 }
 
@@ -1252,6 +1297,10 @@ impl eframe::App for CamoufoxApp {
         self.drain_events(ctx);
         self.tick_background_polling(ctx);
 
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.memory(|m| m.any_popup_open()) {
+            self.close_view_modals();
+        }
+
         self.render_sidebar(ctx);
 
         egui::CentralPanel::default()
@@ -1328,4 +1377,353 @@ pub fn launch_desktop_gui_with_warning(
         }),
     )
     .map_err(|err| AppError::Internal(format!("desktop GUI terminated with error: {err}")))
+}
+
+fn has_busy_modal_state(profiles_ui: &profiles::ProfilesViewState, restoring_backup: bool) -> bool {
+    profiles_ui.editor.as_ref().is_some_and(|m| m.saving)
+        || profiles_ui
+            .cookies_modal
+            .as_ref()
+            .is_some_and(|m| m.importing)
+        || restoring_backup
+}
+
+fn close_non_busy_modals(
+    profiles_ui: &mut profiles::ProfilesViewState,
+    proxies_ui: &mut proxies::ProxiesViewState,
+    cores_ui: &mut cores::CoresViewState,
+    backup_ui: &mut backup::BackupViewState,
+    restoring_backup: bool,
+) {
+    if !profiles_ui.editor.as_ref().is_some_and(|m| m.saving) {
+        profiles_ui.editor = None;
+    }
+    if !profiles_ui
+        .cookies_modal
+        .as_ref()
+        .is_some_and(|m| m.importing)
+    {
+        profiles_ui.cookies_modal = None;
+    }
+    profiles_ui.bulk_assign_modal = None;
+    profiles_ui.delete_confirm = None;
+    proxies_ui.delete_confirm = None;
+    cores_ui.delete_confirm = None;
+    if !restoring_backup {
+        backup_ui.restore_modal = None;
+    }
+    backup_ui.delete_confirm_filename = None;
+}
+
+fn prune_profile_selections_and_modals(
+    list: &[ProfileView],
+    profiles_ui: &mut profiles::ProfilesViewState,
+    backup_ui: &mut backup::BackupViewState,
+    sync_ui: &mut sync_tiler::SyncTilerViewState,
+    debug_prefs: &mut HashMap<String, bool>,
+) {
+    let valid_ids: HashSet<&str> = list.iter().map(|p| p.profile.id.as_str()).collect();
+    let running_ids: HashSet<&str> = list
+        .iter()
+        .filter(|p| p.running)
+        .map(|p| p.profile.id.as_str())
+        .collect();
+    let stopped_ids: HashSet<&str> = list
+        .iter()
+        .filter(|p| !p.running)
+        .map(|p| p.profile.id.as_str())
+        .collect();
+    let debug_running_ids: HashSet<&str> = list
+        .iter()
+        .filter(|p| p.running && p.debug_enabled)
+        .map(|p| p.profile.id.as_str())
+        .collect();
+
+    profiles_ui
+        .selected_ids
+        .retain(|id| valid_ids.contains(id.as_str()));
+    backup_ui
+        .selected_profile_ids
+        .retain(|id| valid_ids.contains(id.as_str()));
+    sync_ui
+        .tiler_selected_ids
+        .retain(|id| running_ids.contains(id.as_str()));
+    sync_ui
+        .launch_debug_selected_ids
+        .retain(|id| stopped_ids.contains(id.as_str()));
+    sync_ui
+        .slave_ids
+        .retain(|id| debug_running_ids.contains(id.as_str()));
+    debug_prefs.retain(|id, _| valid_ids.contains(id.as_str()));
+
+    if profiles_ui.editor.as_ref().is_some_and(|m| {
+        !m.saving
+            && m.editing_id
+                .as_deref()
+                .is_some_and(|id| !valid_ids.contains(id))
+    }) {
+        profiles_ui.editor = None;
+    }
+    if profiles_ui
+        .cookies_modal
+        .as_ref()
+        .is_some_and(|m| !m.importing && !valid_ids.contains(m.profile_id.as_str()))
+    {
+        profiles_ui.cookies_modal = None;
+    }
+    if let Some(target) = profiles_ui.delete_confirm.as_mut() {
+        let drop_target = match target {
+            profiles::DeleteConfirmTarget::Single { id, .. } => !valid_ids.contains(id.as_str()),
+            profiles::DeleteConfirmTarget::Bulk { ids } => {
+                ids.retain(|id| valid_ids.contains(id.as_str()));
+                ids.is_empty()
+            }
+        };
+        if drop_target {
+            profiles_ui.delete_confirm = None;
+        }
+    }
+    if let Some(modal) = profiles_ui.bulk_assign_modal.as_mut() {
+        let empty = match modal {
+            profiles::BulkAssignModal::Proxy { ids, .. }
+            | profiles::BulkAssignModal::Group { ids, .. } => {
+                ids.retain(|id| valid_ids.contains(id.as_str()));
+                ids.is_empty()
+            }
+        };
+        if empty {
+            profiles_ui.bulk_assign_modal = None;
+        }
+    }
+}
+
+fn cleanup_deleted_profile_state(
+    deleted_id: &str,
+    profiles_ui: &mut profiles::ProfilesViewState,
+    backup_ui: &mut backup::BackupViewState,
+    sync_ui: &mut sync_tiler::SyncTilerViewState,
+    debug_prefs: &mut HashMap<String, bool>,
+) {
+    profiles_ui.selected_ids.remove(deleted_id);
+    backup_ui.selected_profile_ids.remove(deleted_id);
+    sync_ui.tiler_selected_ids.remove(deleted_id);
+    sync_ui.launch_debug_selected_ids.remove(deleted_id);
+    sync_ui.slave_ids.remove(deleted_id);
+    debug_prefs.remove(deleted_id);
+
+    if profiles_ui
+        .editor
+        .as_ref()
+        .is_some_and(|m| m.editing_id.as_deref() == Some(deleted_id))
+    {
+        profiles_ui.editor = None;
+    }
+    if profiles_ui
+        .cookies_modal
+        .as_ref()
+        .is_some_and(|m| m.profile_id == deleted_id)
+    {
+        profiles_ui.cookies_modal = None;
+    }
+    if let Some(target) = profiles_ui.delete_confirm.as_mut() {
+        let drop_target = match target {
+            profiles::DeleteConfirmTarget::Single { id, .. } => id == deleted_id,
+            profiles::DeleteConfirmTarget::Bulk { ids } => {
+                ids.retain(|id| id != deleted_id);
+                ids.is_empty()
+            }
+        };
+        if drop_target {
+            profiles_ui.delete_confirm = None;
+        }
+    }
+    if let Some(modal) = profiles_ui.bulk_assign_modal.as_mut() {
+        let empty = match modal {
+            profiles::BulkAssignModal::Proxy { ids, .. }
+            | profiles::BulkAssignModal::Group { ids, .. } => {
+                ids.retain(|id| id != deleted_id);
+                ids.is_empty()
+            }
+        };
+        if empty {
+            profiles_ui.bulk_assign_modal = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fingerprint;
+    use crate::models::{CorePolicy, OsTarget, Profile, RestoreMode};
+
+    fn sample_profile_view(id: &str, running: bool, debug_enabled: bool) -> ProfileView {
+        let fp = fingerprint::generate_fingerprint(EngineType::Camoucat, OsTarget::Windows, None);
+        ProfileView {
+            profile: Profile {
+                id: id.to_string(),
+                name: format!("Profile {id}"),
+                engine: EngineType::Camoucat,
+                os_target: OsTarget::Windows,
+                proxy_id: None,
+                group_name: String::new(),
+                tags: Vec::new(),
+                notes: String::new(),
+                fingerprint: fp,
+                core_policy: CorePolicy::Auto,
+                pinned_core_version: None,
+                user_data_rel_path: format!("profiles/{id}"),
+                last_launched_at: None,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            running,
+            pid: running.then_some(1234),
+            relay_port: None,
+            debug_port: (running && debug_enabled).then_some(9222),
+            debug_enabled,
+            effective_core_version: Some("159.0-beta.48".to_string()),
+            proxy_summary: None,
+        }
+    }
+
+    #[test]
+    fn prune_profile_selections_clears_ghost_and_wrong_state_ids() {
+        let list = vec![
+            sample_profile_view("p-run-dbg", true, true),
+            sample_profile_view("p-run-nodbg", true, false),
+            sample_profile_view("p-stop", false, false),
+        ];
+
+        let mut profiles_ui = profiles::ProfilesViewState::default();
+        let mut backup_ui = backup::BackupViewState::default();
+        let mut sync_ui = sync_tiler::SyncTilerViewState::default();
+        let mut debug_prefs = HashMap::new();
+
+        for id in ["p-run-dbg", "p-run-nodbg", "p-stop", "p-deleted"] {
+            profiles_ui.selected_ids.insert(id.to_string());
+            backup_ui.selected_profile_ids.insert(id.to_string());
+            sync_ui.tiler_selected_ids.insert(id.to_string());
+            sync_ui.launch_debug_selected_ids.insert(id.to_string());
+            sync_ui.slave_ids.insert(id.to_string());
+            debug_prefs.insert(id.to_string(), true);
+        }
+
+        let deleted_view = sample_profile_view("p-deleted", false, false);
+        profiles_ui.editor = Some(profiles::ProfileEditorModal::from_profile(
+            &deleted_view,
+            false,
+        ));
+        profiles_ui.cookies_modal = Some(profiles::CookiesModalState {
+            profile_id: "p-deleted".to_string(),
+            profile_name: "Deleted".to_string(),
+            json_text: String::new(),
+            cookie_count: 0,
+            loading: false,
+            importing: false,
+            error: None,
+        });
+
+        prune_profile_selections_and_modals(
+            &list,
+            &mut profiles_ui,
+            &mut backup_ui,
+            &mut sync_ui,
+            &mut debug_prefs,
+        );
+
+        assert!(!profiles_ui.selected_ids.contains("p-deleted"));
+        assert_eq!(profiles_ui.selected_ids.len(), 3);
+        assert!(!backup_ui.selected_profile_ids.contains("p-deleted"));
+        assert_eq!(backup_ui.selected_profile_ids.len(), 3);
+        assert!(!debug_prefs.contains_key("p-deleted"));
+
+        assert!(sync_ui.tiler_selected_ids.contains("p-run-dbg"));
+        assert!(sync_ui.tiler_selected_ids.contains("p-run-nodbg"));
+        assert!(!sync_ui.tiler_selected_ids.contains("p-stop"));
+        assert!(!sync_ui.tiler_selected_ids.contains("p-deleted"));
+
+        assert!(sync_ui.launch_debug_selected_ids.contains("p-stop"));
+        assert!(!sync_ui.launch_debug_selected_ids.contains("p-run-dbg"));
+        assert!(!sync_ui.launch_debug_selected_ids.contains("p-deleted"));
+
+        assert!(sync_ui.slave_ids.contains("p-run-dbg"));
+        assert!(!sync_ui.slave_ids.contains("p-run-nodbg"));
+        assert!(!sync_ui.slave_ids.contains("p-stop"));
+
+        assert!(profiles_ui.editor.is_none());
+        assert!(profiles_ui.cookies_modal.is_none());
+    }
+
+    #[test]
+    fn close_non_busy_modals_preserves_mid_flight_operations_only() {
+        let mut profiles_ui = profiles::ProfilesViewState::default();
+        let mut proxies_ui = proxies::ProxiesViewState::default();
+        let mut cores_ui = cores::CoresViewState::default();
+        let mut backup_ui = backup::BackupViewState::default();
+
+        // Busy saving editor, loading-only cookies modal (NOT busy), busy restore modal
+        let mut editor = profiles::ProfileEditorModal::new_create(None);
+        editor.saving = true;
+        profiles_ui.editor = Some(editor);
+        profiles_ui.cookies_modal = Some(profiles::CookiesModalState {
+            profile_id: "p1".to_string(),
+            profile_name: "P1".to_string(),
+            json_text: String::new(),
+            cookie_count: 0,
+            loading: true,
+            importing: false,
+            error: None,
+        });
+        profiles_ui.delete_confirm = Some(profiles::DeleteConfirmTarget::Single {
+            id: "p1".to_string(),
+            name: "P1".to_string(),
+        });
+        backup_ui.restore_modal = Some(backup::RestoreModalState {
+            filename: "b.cfbak".to_string(),
+            encrypted: false,
+            mode: RestoreMode::Merge,
+            password: String::new(),
+            confirmed: true,
+            error: None,
+        });
+
+        assert!(has_busy_modal_state(&profiles_ui, true));
+        close_non_busy_modals(
+            &mut profiles_ui,
+            &mut proxies_ui,
+            &mut cores_ui,
+            &mut backup_ui,
+            true,
+        );
+
+        assert!(
+            profiles_ui.editor.is_some(),
+            "saving editor must not be closed mid-flight"
+        );
+        assert!(
+            profiles_ui.cookies_modal.is_none(),
+            "loading-only cookies modal must be closeable"
+        );
+        assert!(profiles_ui.delete_confirm.is_none());
+        assert!(
+            backup_ui.restore_modal.is_some(),
+            "active restore modal must not be closed mid-flight"
+        );
+
+        // Once not busy, all modals close cleanly
+        if let Some(ed) = profiles_ui.editor.as_mut() {
+            ed.saving = false;
+        }
+        assert!(!has_busy_modal_state(&profiles_ui, false));
+        close_non_busy_modals(
+            &mut profiles_ui,
+            &mut proxies_ui,
+            &mut cores_ui,
+            &mut backup_ui,
+            false,
+        );
+        assert!(profiles_ui.editor.is_none());
+        assert!(backup_ui.restore_modal.is_none());
+    }
 }

@@ -19,6 +19,9 @@ use crate::window_tiler;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Maximum number of JSON-RPC requests permitted inside a single MCP batch array.
+pub const MAX_MCP_BATCH_SIZE: usize = 64;
+
 /// Run the MCP JSON-RPC 2.0 server over stdio (`stdin` -> `stdout`).
 ///
 /// INVARIANT: `stdout` is reserved EXCLUSIVELY for newline-delimited JSON-RPC 2.0 frames.
@@ -66,6 +69,16 @@ pub async fn handle_jsonrpc_value(state: Arc<AppState>, payload: Value) -> Optio
                 Value::Null,
                 -32600,
                 "invalid empty batch".to_string(),
+            ));
+        }
+        if items.len() > MAX_MCP_BATCH_SIZE {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                format!(
+                    "batch size {} exceeds maximum of {MAX_MCP_BATCH_SIZE}",
+                    items.len()
+                ),
             ));
         }
         let mut results = Vec::new();
@@ -762,5 +775,26 @@ mod tests {
         .expect("resp");
         assert_eq!(ok_del["result"]["isError"], false);
         assert_eq!(ok_del["result"]["structuredContent"]["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_oversized_batch_and_allows_bounded_batch() {
+        let (_tmp, state) = test_state();
+
+        let oversized: Vec<Value> = (0..=MAX_MCP_BATCH_SIZE)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let err_resp = handle_jsonrpc_value(Arc::clone(&state), Value::Array(oversized))
+            .await
+            .expect("oversized batch error");
+        assert_eq!(err_resp["error"]["code"], -32600);
+
+        let valid_batch: Vec<Value> = (1..=3)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let ok_resp = handle_jsonrpc_value(state, Value::Array(valid_batch))
+            .await
+            .expect("valid batch response");
+        assert_eq!(ok_resp.as_array().expect("array").len(), 3);
     }
 }

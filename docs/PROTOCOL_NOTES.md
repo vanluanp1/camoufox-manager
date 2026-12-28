@@ -41,18 +41,26 @@ In Camoucat's `camoucat.cfg`, startup prefs are loaded before the first window o
    * `network.proxy.socks_remote_dns`: `true` (prevents local DNS leaks)
    * `network.proxy.no_proxies_on`: `""`
    * `network.proxy.allow_hijacking_localhost`: `false`
-3. **WebRTC Leak Hardening (Camoucat FF142+ / #538):**
+3. **WebRTC Leak Hardening (Camoucat FF142+ / #538 & Hot-Swap Safety):**
    * Keep host candidates obfuscated via mDNS (`media.peerconnection.ice.obfuscate_host_addresses = true`, `media.peerconnection.ice.no_host = false`) — suppressing host candidates (`no_host = true`) produces an unnatural single-`srflx` ICE shape that anti-bot scripts flag.
-   * For proxied profiles, constrain ICE to proxy (`media.peerconnection.ice.proxy_only_if_behind_proxy = true` / `media.peerconnection.ice.default_address_only = true`).
+   * Keep `media.peerconnection.ice.proxy_only_if_behind_proxy = true` and `media.peerconnection.ice.proxy_only_if_pbmode = true` whenever `relay_port > 0 || has_upstream_proxy` (`build_camoucat_proxy_prefs`), matching `camoucat.cfg` defaults so a live Direct → Proxy hot-swap cannot leak raw UDP candidates.
+   * Partial GeoIP & `exit_ip` sync (`apply_proxy_geo_to_fingerprint` / `clear_proxy_network_fp`): populates `webrtc:ipv4` or `webrtc:ipv6` from `exit_ip` (clearing the opposite family) across create, update, bulk assign, and check, and clears stale `webrtc:ipv4`/`ipv6` whenever a proxy is unassigned or deleted.
+4. **Startup `Intl` Locale Prefs (`src/engine/camoucat.rs`):**
+   * Automatically injects `intl.locale.requested` (`fp.locale`) and `intl.accept_languages` (`fp.languages.join(", ")`) into `CAMOU_PREFS_*` when absent from user overrides so `Intl.DateTimeFormat`, `Intl.NumberFormat`, and `Date().toString()` match non-`en-US` profiles from startup.
 
-### 1.3. Camoucat Core Layout & CLI Arguments
+### 1.3. Camoucat Core Layout, Linux Fontconfig Isolation & CLI Arguments
 * Installed directory layout (mirrors official Camoucat archives, ~1.34 GB):
   * Executable: `camoucat` (Linux) / `camoucat.exe` (Windows)
-  * Metadata: `version.json` (`version`, `build`, `asset_id`, `asset_size`, `sha256`), `camoucat.cfg`, `properties.json`
+  * Metadata & Fonts: `version.json` (`version`, `build`, `asset_id`, `asset_size`, `sha256`), `camoucat.cfg`, `properties.json`, `fontconfig/{windows,macos,linux}/fonts.conf`, `fonts/groups.json`
+* **Linux Per-Profile `FONTCONFIG_FILE` (`prepare_linux_fontconfig`):**
+  * Under `#[cfg(target_os = "linux")]`, reads `<core_dir>/fontconfig/{windows,macos,linux}/fonts.conf` and `<core_dir>/fonts/groups.json` (`readBy["win"|"mac"|"lin"]`), rewrites `<dir prefix="cwd">fonts</dir>` into XML-escaped absolute `<dir><core_dir>/fonts/<group></dir>` paths, writes `<user_data_dir>/camoucat-fonts.conf`, and sets `FONTCONFIG_FILE` in the spawned environment — preventing `0/35` missing OS fonts and host Linux font leaks.
+* **Projected `CAMOU_CONFIG_*` Coherence Keys (`build_camoucat_config_value` / `build_camou_config_map`):**
+  * Projects `navigator.appVersion`, `locale:language`, `locale:region`, `locale:all` (`fp.languages.join(",")`), `screen.availTop` (`25` on macOS, `0` otherwise), `screen.availLeft` (`0`), `input:windowsKeyboard` (`os == OsTarget::Windows`), and `webrtc:ipv4`/`ipv6`.
 * Standard CLI invocation:
   * `-profile <abs_profile_dir>`
   * `-no-remote` (allows multiple independent profiles simultaneously)
-  * `--class camou-prof-<profile_id>` (Linux window tagging for `WindowTiler`)
+  * `-width <w> -height <h>` clamped inside spoofed avail dimensions with GTK CSD margin (`avail_w.saturating_sub(140).clamp(800, 1280).min(avail_w)` × `avail_h.saturating_sub(140).clamp(560, 800).min(avail_h)`) so `window.outer* <= screen.*`.
+  * Linux window tagging (`#[cfg(target_os = "linux")]`): passes BOTH `--class camou-prof-<profile_id>` and `--name camou-prof-<profile_id>` plus `MOZ_APP_REMOTINGNAME=camou-prof-<profile_id>` in env so Wayland (`xdg_toplevel.app_id` / KWin / Hyprland / Sway / `kdotool`) and X11 (`WM_CLASS`) both match.
   * **ONLY when `enable_debug == true`:** `--remote-debugging-port <port>` (opens WebDriver BiDi on `127.0.0.1:<port>`). Never pass this flag on normal launches!
 
 ---
@@ -70,11 +78,15 @@ In Camoucat's `camoucat.cfg`, startup prefs are loaded before the first window o
 | `--fingerprint-platform=<os>` | Spoofed OS platform: `windows`, `macos`, or `linux` | Must match profile's `os_target` and UA platform token. |
 | `--fingerprint-brand=<brand>` | Browser brand (`Chrome`, `Edge`, `Opera`, `Vivaldi`) | Default `Chrome`; aligns `navigator.userAgentData` / `Sec-CH-UA`. |
 | `--fingerprint-brand-version=<ver>` | Major/full brand version (when supported by core build) | Kept in sync by Smart UA Sync. |
+| `--fingerprint-platform-version=<ver>` | Spoofed OS platform version (emitted in both `Some(chrom)` and fallback branches) | Aligns `Sec-CH-UA-Platform-Version`. |
+| `--fingerprint-memory=<gb>` | Spoofed `navigator.deviceMemory` when `device_memory > 0` | Keeps JS memory aligned with FP config. |
 | `--timezone=<iana_tz>` | Spoofed IANA timezone (e.g., `America/New_York`) | Derived from GeoIP of assigned proxy or manual override. |
-| `--lang=<bcp47>` | Accept-Language / UI locale (e.g., `en-US`) | Aligned with GeoIP country when configured. |
+| `--lang=<bcp47>` | Primary UI locale (e.g., `en-US`, `de-DE`) | On Linux, also sets `LANG` & `LC_ALL` to `<lang_underscore>.UTF-8` (`bcp47_to_posix_utf8`) so ICU/`Intl` matches `--lang`. |
+| `--accept-lang=<tags>` | Plain comma-separated BCP-47 tags **WITHOUT `;q=...`** (e.g., `de-DE,de,en-US,en`) | Enforced via `format_chromium_accept_lang` / `sanitize_chromium_accept_lang`; Chromium appends `;q=` itself (passing `;q=` corrupts `Accept-Language` & `navigator.languages`!). |
+| `--window-size=<w>,<h>` | Initial viewport clamped to `avail_w.min(1280),avail_h.min(720)` | Guarantees `window.outer* <= screen.*`. |
 | `--proxy-server=<scheme>://127.0.0.1:<port>` | Points strictly to per-profile Local Proxy Relay | Never include `user:pass` here. |
 | `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"` | Blocks all local OS DNS lookups when proxied | **Mandatory** whenever `--proxy-server` is set; prevents DNS leaks! |
-| `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` | Prevents raw UDP WebRTC WAN/LAN IP leaks | Applied whenever a proxy is active. |
+| `--webrtc-ip-handling-policy=disable_non_proxied_udp` & `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` | Prevents raw UDP WebRTC WAN/LAN IP leaks across both Chromium 150+ and 132–149 | Emit **BOTH** switches whenever a proxy/relay is active; both flags (+ `--disable-non-proxied-udp`) are blocked in `extra_args`. |
 | `--class=camou-prof-<profile_id>` | Linux WM_CLASS / Wayland `app_id` tag | Enables `WindowTiler` matching on Linux. |
 | `--no-first-run` `--no-default-browser-check` | Suppresses first-run dialogs and prompts | Standard clean launch flags. |
 | `--remote-debugging-port=<port>` | **OPT-IN ONLY** (`enable_debug == true`) | Bound to `127.0.0.1`; omitted on normal launches (see ADR-0002). |
@@ -83,14 +95,20 @@ In Camoucat's `camoucat.cfg`, startup prefs are loaded before the first window o
 
 * **`start_url` & `extra_args` Defense-in-Depth (`src/lib.rs` + `src/engine/{mod,camoucat,chromium}.rs`):**
   * `start_url`: Rejects leading `-` (CLI flag injection), ASCII control chars, and schemes other than `http://`, `https://`, or `about:blank`.
-  * `extra_args`: Unconditionally blocks isolation overrides (`-profile`, `--profile`, `--user-data-dir`, `--proxy-server`, `--proxy-pac-url`, `--no-proxy-server`, `--host-resolver-rules`); blocks `--remote-debugging*`, `-marionette`, `--devtools`, and `--inspect*` whenever `enable_debug == false` (protects [ADR-0002](adr/0002-opt-in-debug-port.md)).
-* **Profile OS Update & Randomize-FP API (`src/api.rs`, `src/lib.rs`):**
+  * `extra_args`: Unconditionally blocks isolation & leak overrides (`-profile`, `--profile`, `--user-data-dir`, `--proxy-server`, `--proxy-pac-url`, `--no-proxy-server`, `--proxy-auto-detect`, `--host-resolver-rules`, `--webrtc-ip-handling-policy`, `--force-webrtc-ip-handling-policy`, `--disable-non-proxied-udp`); blocks `--remote-debugging*`, `-marionette`, `--devtools`, and `--inspect*` whenever `enable_debug == false` (protects [ADR-0002](adr/0002-opt-in-debug-port.md)).
+* **Profile Fingerprint Validation, OS Update & Randomize-FP API (`src/api.rs`, `src/lib.rs`):**
+  * `service::validate_profile_fingerprint` validates engine payload/OS coherence (`fp.os`, `camoucat`/`chromium` presence, `chromium.platform`, `extra_args`) plus finite numeric bounds (`GeoLocation` lat/lon/accuracy, positive screen width/height, `DPR`, `CPU`, `color_depth`) on `create_profile` and `update_profile`.
   * `PUT /api/profiles/{id}` applies `os_target` and `req.fingerprint` so stale `fp.os` can never overwrite a newly selected OS; when `os_target` changes with `req.fingerprint == None`, regenerates a full OS-matching fingerprint while preserving attached proxy GeoIP.
-  * `POST /api/profiles/{id}/randomize-fp` accepts an optional JSON body `{ "os_target": "windows" | "macos" | "linux" }` (empty body still uses the saved profile OS).
+  * `POST /api/profiles/{id}/randomize-fp` accepts an optional JSON body `{ "os_target": "windows" | "macos" | "linux" }` (empty body still uses the saved profile OS); `POST /api/fingerprint/preview` previews without mutating SQLite.
 * **Strict Proxy Parsing & Deduplication (`src/proxy_checker.rs`, `src/lib.rs`):**
-  * Bracketed IPv6 hosts are validated strictly via `std::net::Ipv6Addr::from_str` (rejecting `[bad host]:8080`, `[]:8080`, stray brackets/whitespace/control chars) and formatted with brackets in display names (`http://[::1]:8080`, `socks5://[::1]:1080`).
+  * Bracketed IPv6 `[ipv6]:port[:user:pass]` is validated strictly via `std::net::Ipv6Addr::from_str` **before** `rsplit_once('@')` (so passwords with `@` like `[::1]:8081:u:p@ss` parse cleanly while `[bad host]:8080` and `[]:8080` are rejected) and formatted with brackets in display names (`http://[::1]:8080`, `socks5://[::1]:1080`).
   * Scheme URLs (`http://`, `https://`, `socks5://`) MUST include an explicit `:port` in the authority (including `:80`/`:443`); portless URLs return `400 BadRequest("proxy missing :port")`.
   * Structured `POST /api/proxies` runs the same `validate_proxy_host` rules. Bulk `raw_lines` deduplicates identical `(protocol, host_lowercase, port, username, password)` entries preserving first-seen order.
+* **Resource & DoS Caps (`src/proxy_relay.rs`, `src/backup.rs`, `src/mcp.rs`, `src/core_manager.rs`):**
+  * Proxy relay: `MAX_ACTIVE_CONNECTIONS = 256`, anti-slowloris `timeout_at` header deadline, `tokio::select!` shutdown cancellation across pre-tunnel handshakes.
+  * Backup restore decompression caps: `16 MiB` metadata (`manifest.json` / `cookies/*.json`), `100,000` archive entries, `4 GiB` total extracted bytes; `RestoreMode::Merge` enforces `validate_safe_profile_id` and exact 5-field proxy collision matching.
+  * MCP JSON-RPC batch cap: `MAX_MCP_BATCH_SIZE = 64` (oversized batches return `-32600`).
+  * Core downloads: `60s` streaming chunk read timeout and bounded `core_tasks` retention (`64` finished tasks).
 
 ---
 
@@ -120,7 +138,7 @@ See [ADR-0002](adr/0002-opt-in-debug-port.md).
   * Navigation broadcast: `browsingContext.navigate` (`{ context, url, wait: "none" }`).
   * Input replay: `input.performActions` (pointer move/down/up + key down/up actions) with the same per-slave random delay & coordinate jitter.
   * **Mandatory Teardown (`session.end`):** Firefox allows only a single active WebDriver BiDi session per browser instance. `BiDiSyncTransport::close()` MUST send `{"id": ..., "method": "session.end", "params": {}}` (with bounded 2s send/ack timeouts) before closing the WebSocket so subsequent Sync restarts never fail with `"invalid session id"`.
-  * **Session Coordinator Safety:** `stop_sync` awaits all slave worker `JoinHandle`s and `master.close()` before returning; `start_sync` returns `AppError::Internal` and resets `active = false` whenever `connected_slaves.is_empty()`; `action_registry` keys unregistration on `started_at` so an exiting old session can never wipe a newly started session's channel.
+  * **Session Coordinator Safety:** Lifecycle start/stop is serialized under a dedicated mutex; `stop_sync` cancels queued jitter delays via `cancel_rx` and awaits all slave worker `JoinHandle`s and `master.close()` before returning; `service::stop_profile` calls `on_profile_stopped` to immediately prune stopped/deleted slaves and auto-stop sync when the last slave exits; `start_sync` returns `AppError::Internal` and resets `active = false` whenever `connected_slaves.is_empty()`; `action_registry` keys unregistration on `started_at` so an exiting old session can never wipe a newly started session's channel.
 
 ---
 
@@ -130,9 +148,14 @@ See [ADR-0002](adr/0002-opt-in-debug-port.md).
 * **Delimited OS/Arch Matching:** Asset filenames are split on non-alphanumeric separators (`asset_tokens`). Windows and Linux matchers explicitly reject `darwin`/`macos`/`mac` assets (preventing naive `"darwin".contains("win")` false positives on Windows) and match only delimited tokens (`win`/`win64`/`win32`/`windows`, `lin`/`linux`).
 * **Safe Tar Symlink Extraction (`extract_tar_safe`):** Linux `.tar.xz`/`.tar.gz` Chromium archives rely on internal symlinks (e.g., `lib*.so`, binary wrappers). `extract_tar_safe` validates symlink targets via `validate_relative_symlink_target` (rejects empty, absolute, or `dest_dir`-escaping `..` targets) and creates safe internal relative symlinks on Unix (`std::os::unix::fs::symlink`).
 
-### 4.2. Smart UA Sync Rules (`src/fingerprint.rs`)
+### 4.2. Smart UA Sync & Hardware Pool Realism (`src/fingerprint.rs`, `src/lib.rs`)
 
-When a browser core upgrades (e.g., Camoucat `158.0` → `159.0` or Chromium `134.0.6998.88` → `135.0.7049.41`), profiles with `core_policy = "auto"` update **only version tokens** so their HTTP/JS version matches the actual engine TLS/HTTP2/JS-engine behavior without resetting hardware identity.
+When a browser core upgrades (e.g., Camoucat `158.0` → `159.0` or Chromium `150.0.7871.186` → `158.0.8127.107`), profiles with `core_policy = "auto"` update **only version tokens** so their HTTP/JS version matches the actual engine TLS/HTTP2/JS-engine behavior without resetting hardware identity. Additionally, `service::launch_profile` executes `fingerprint::smart_ua_sync(&mut profile.fingerprint, profile.engine, &core_version)` immediately after `resolve_core_for_profile` (persisting `updated_at` if version tokens changed) so restored, pre-install, or switched profiles never launch a binary with mismatched `User-Agent`, `Sec-CH-UA`, or `--fingerprint-brand-version`.
+
+* **Realistic OS & Hardware Pools (`src/fingerprint.rs`, `src/models.rs`):**
+  * `DEFAULT_CHROMIUM_MAJOR = 150` (both generator and `FingerprintConfig::baseline`).
+  * `MACOS_HW_CONCURRENCY_POOL = &[8, 10, 12, 16]` for `OsTarget::Macos` (Apple Silicon M1/M2/M3/Pro start at 8 cores; Windows/Linux use `&[4, 8, 12, 16]`).
+  * Platform version pools include Windows 11 24H2 (`"19.0.0"`) and macOS Sequoia (`"15.2.0"`).
 
 #### Invariant Preservation Rules
 * **MUST UPDATE:**
