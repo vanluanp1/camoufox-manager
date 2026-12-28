@@ -480,6 +480,7 @@ cargo test
   * [ADR-0002: Opt-In Debug Ports & `Runtime.enable`-Free Sync](docs/adr/0002-opt-in-debug-port.md)
   * [ADR-0003: Cross-OS Cookie Portability & Relative-Path Storage](docs/adr/0003-cross-os-cookie-portability.md)
   * [ADR-0004: Pure-Rust Native GUI & Wayland VSync Resilience](docs/adr/0004-native-gui-and-wayland-vsync.md)
+  * [ADR-0005: Empirical Fingerprint Coherence & Leak-Prevention Invariants](docs/adr/0005-fingerprint-coherence-and-leak-prevention.md)
 * **[CHANGELOG.md](CHANGELOG.md)** — Version history, migrations & QA hardening log.
 
 ### License

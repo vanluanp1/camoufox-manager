@@ -232,4 +232,4 @@ Xem bảng chẩn đoán đầy đủ tại [docs/TROUBLESHOOTING.md](TROUBLESHO
 
 * [README.md (English)](../README.md) · [ARCHITECTURE.md](../ARCHITECTURE.md) · [AGENTS.md](../AGENTS.md) · [Rust Conventions](../.agent/rules/rust-conventions.md)
 * [PROTOCOL_NOTES.md](PROTOCOL_NOTES.md) · [TROUBLESHOOTING.md](TROUBLESHOOTING.md) · [CHANGELOG.md](../CHANGELOG.md)
-* ADRs: [0001](adr/0001-local-proxy-relay.md) · [0002](adr/0002-opt-in-debug-port.md) · [0003](adr/0003-cross-os-cookie-portability.md) · [0004](adr/0004-native-gui-and-wayland-vsync.md)
+* ADRs: [0001](adr/0001-local-proxy-relay.md) · [0002](adr/0002-opt-in-debug-port.md) · [0003](adr/0003-cross-os-cookie-portability.md) · [0004](adr/0004-native-gui-and-wayland-vsync.md) · [0005](adr/0005-fingerprint-coherence-and-leak-prevention.md)

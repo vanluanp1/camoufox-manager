@@ -97,9 +97,9 @@ Strict trait boundaries isolate OS-specific and engine-specific logic so future 
 | Trait / Component | Location | Implementations | Responsibility |
 | :--- | :--- | :--- | :--- |
 | `BrowserEngine` | `src/lib.rs` (trait), `src/engine/` (impls) | `CamoucatEngine` (`camoucat.rs`), `ChromiumEngine` (`chromium.rs`) | Resolve binary path from active/pinned core, construct safe CLI args & env vars, apply relay endpoint, attach optional debug port, return launch spec. |
-| `WindowTiler` | `src/lib.rs` (trait), `src/window_tiler/` (impls) | `LinuxWindowTiler` (`linux.rs`), `WindowsWindowTiler` (`windows.rs`) | Detect monitors & desktop environment, compute grid rects `(x, y, w, h)` with gaps, locate target browser windows via Job Object PID tree (`HWND`) or `--class`/`app_id` (`camou-prof-<id>`), apply placement. |
-| `SyncTransport` | `src/lib.rs`, `src/synchronizer.rs` | `CdpSyncTransport` (Chromium), `BiDiSyncTransport` (Camoucat) | Connect over loopback WebSocket (`tokio-tungstenite`), observe Master input/navigation, dispatch jittered events to Slaves without leaking automation globals. |
-| `ProxyRelay` | `src/proxy_relay.rs` | `LocalProxyRelay` (Tokio TCP listener pool) | Spawn one `127.0.0.1:0` relay per active profile, authenticate upstream over HTTP CONNECT or SOCKS5 (RFC 1929), and support runtime upstream hot-swap via `RwLock`/watch channel. |
+| `WindowTiler` | `src/lib.rs` (trait), `src/window_tiler/` (impls) | `LinuxWindowTiler` (`linux.rs`), `WindowsWindowTiler` (`windows.rs`) | Detect monitors & desktop environment, compute grid rects `(x, y, w, h)` with gaps, locate target browser windows via Job Object PID tree (`HWND`, ranking main windows & filtering tool windows) or `--class`/`--name`/`MOZ_APP_REMOTINGNAME` (`camou-prof-<id>`), and project KDE KWin 6 grids inside live `workspace.clientArea(KWin.MaximizeArea, ...)`. |
+| `SyncTransport` | `src/lib.rs`, `src/synchronizer.rs` | `CdpSyncTransport` (Chromium), `BiDiSyncTransport` (Camoucat) | Connect over loopback WebSocket (`tokio-tungstenite`), serialize session lifecycle, observe Master input/navigation (incl. Chromium Master Back/Forward), dispatch jittered events without `Runtime.enable`, cancel queued backlog on stop, send BiDi `session.end`, and auto-prune stopped slaves via `on_profile_stopped`. |
+| `ProxyRelay` | `src/proxy_relay.rs` | `LocalProxyRelay` (Tokio TCP listener pool) | Spawn one `127.0.0.1:0` relay per active profile (`MAX_ACTIVE_CONNECTIONS = 256`), authenticate upstream over HTTP `CONNECT`, **HTTPS TLS (`tokio-rustls` + `webpki-roots`)**, or SOCKS5 (`RFC 1929`), cancel pre-tunnel handshakes immediately on stop (`tokio::select!`), enforce anti-slowloris `timeout_at` deadlines, and hot-swap upstreams live via `RwLock`. |
 
 Supporting modules:
 * `src/error.rs`: Unified `AppError` (`thiserror`) implementing Axum `IntoResponse` and mapping to structured JSON error payloads (`{ "error", "code" }`).
@@ -109,7 +109,7 @@ Supporting modules:
   2. `std::env::current_exe()` (`resolve_root_from_exe`): binaries inside `<repo>/target/{release,debug}/` or `<repo>/target/<triple>/{release,debug}/` anchor `root_dir` to `<repo>`; standalone portable binaries anchor `root_dir` to `exe_dir` (preventing stray `~/data/` creation from OS menu shortcuts).
   3. Fallback to `current_dir()` only when `current_exe()` fails or resides in system bin paths (`/usr/bin`, `/bin`, `/usr/local/bin`, `/sbin`, `/usr/sbin`).
   Also holds `auth.token` bootstrap (`0600` on Unix) and `AppState` (DB handle, `running_profiles`, `launching_profiles` atomic RAII set, relay pool, download tasks, sync session, redacted log ring buffer).
-* `src/process.rs`: Platform-abstracted child process supervision — **Win32 Job Objects** (`CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows and process group (`PGID`) tracking on Linux to eliminate zombie browser subprocesses and resolve child PIDs for window tiling.
+* `src/process.rs`: Platform-abstracted child process supervision — **Win32 Job Objects** (`CreateJobObjectW` + graceful `WM_CLOSE` pass before `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows and Unix process groups (`-pgid`) on Linux, paired with a race-safe `spawn_exit_watcher` (`watched_relay_port` guard + `None => true` cleanup after diagnostics pruning) and `service::stop_profile` → `synchronizer::on_profile_stopped` pruning.
 
 ---
 
@@ -139,23 +139,25 @@ sequenceDiagram
     API-->>User: 200 OK { profile_id, engine, pid, core_version, relay_port, debug_port, ws_endpoint, window_class, started_at }
 ```
 
-### Concurrency, Input Validation & OS-Coherence Guards
+### Concurrency, Input Validation, Launch-Time UA Sync & OS-Coherence Guards
 * **Atomic `LaunchGuard` (`AppState::launching_profiles`):** `service::launch_profile` acquires an RAII `LaunchGuard` on `profile_id` before checking `running_profiles`, starting a proxy relay, or spawning a browser. Concurrent double-launches deterministically return `409 Conflict` with zero orphan processes or leaked relays; the guard releases automatically on return, error, or cancellation.
-* **Defense-in-Depth CLI Sanitization:** Both `service::launch_profile` and each engine's `build_launch_spec` validate `start_url` (`http://`/`https://`/`about:blank`, no leading `-` or control chars) and `extra_args` (blocking profile/proxy isolation flags unconditionally and blocking `--remote-debugging*` / `-marionette` / `--devtools` / `--inspect*` when `enable_debug == false`).
-* **Profile OS ↔ Fingerprint Coherence:** `PUT /api/profiles/{id}` changing `os_target` without an explicit fingerprint regenerates a matching OS fingerprint (preserving attached proxy GeoIP); `POST /api/profiles/{id}/randomize-fp` accepts an optional `{ "os_target": "windows" | "macos" | "linux" }` body so edits randomize for the newly selected OS before save.
+* **Launch-Time `smart_ua_sync` ([ADR-0005](docs/adr/0005-fingerprint-coherence-and-leak-prevention.md)):** Immediately after `core_manager::resolve_core_for_profile`, `service::launch_profile` executes `fingerprint::smart_ua_sync(&mut profile.fingerprint, profile.engine, &core_version)` (persisting `updated_at` if changed) so every launch aligns `User-Agent`, `Sec-CH-UA`, and full 4-part Chromium `--fingerprint-brand-version` to the resolved core binary while preserving hardware identity.
+* **Defense-in-Depth CLI Sanitization & Fingerprint Bounds:** Both `service` and `engine` validate `start_url` (`http://`/`https://`/`about:blank`, no leading `-` or control chars) and `extra_args` (blocking profile/proxy/WebRTC isolation flags including `--webrtc-ip-handling-policy` & `--disable-non-proxied-udp` unconditionally, and blocking `--remote-debugging*` / `-marionette` / `--devtools` / `--inspect*` when `enable_debug == false`). `service::validate_profile_fingerprint` rejects mismatched engine/OS payloads and out-of-range `GeoLocation`, screen, `DPR`, `CPU`, and `color_depth` values on create/update.
+* **Profile OS ↔ Fingerprint Coherence & Read-Only Preview:** `PUT /api/profiles/{id}` changing `os_target` without an explicit fingerprint regenerates a matching OS fingerprint (preserving attached proxy GeoIP & `exit_ip` → `webrtc:ipv4`/`ipv6`); `POST /api/profiles/{id}/randomize-fp` accepts optional `{ "os_target" }`; `POST /api/fingerprint/preview` previews fingerprints without mutating SQLite.
 
 ### Engine-Specific Launch Paths
 
 1. **Camoucat (Firefox / Camoufox) — `src/engine/camoucat.rs`:**
-   * Resolves `camoucat` (Linux) or `camoucat.exe` (Windows) from `data/cores/camoucat/<version>/` (or detected local cache fallback if configured).
-   * Passes `-profile <abs_profile_dir>` and `--class camou-prof-<id>` (Linux window tagging).
-   * Injects spoofed fingerprint attributes via compact JSON chunked into `CAMOU_CONFIG_1..N` (`<= 2048` bytes per variable) and startup Firefox prefs (including proxy loopback host/port and WebRTC proxy-only hardening) into `CAMOU_PREFS_1..N` (`<= 2048` bytes per variable).
+   * Resolves `camoucat` (Linux) or `camoucat.exe` (Windows) from `data/cores/camoucat/<version>/` (or auto-discovered local cache fallback).
+   * Under Linux (`#[cfg(target_os = "linux")]`), generates `<user_data_dir>/camoucat-fonts.conf` from `<core_dir>/fontconfig/{windows,macos,linux}/fonts.conf` + `fonts/groups.json` and exports `FONTCONFIG_FILE` (isolating spoofed OS fonts with zero host Linux font leaks), and sets `--class`, `--name`, and `MOZ_APP_REMOTINGNAME=camou-prof-<id>` for Wayland/X11 window matching.
+   * Passes `-profile <abs_profile_dir>`, `-no-remote`, and `-width`/`-height` clamped inside spoofed avail dimensions (GTK CSD margin) so `window.outer* <= screen.*`.
+   * Injects spoofed fingerprint attributes (`navigator.appVersion`, `locale:*`, `screen.availTop`/`availLeft`, `input:windowsKeyboard`, `webrtc:ipv4`/`ipv6`) via compact JSON chunked into `CAMOU_CONFIG_1..N` (`<= 2048` bytes) and startup Firefox prefs (strict `String`/`bool`/`i32` validated: `intl.locale.requested`, `intl.accept_languages`, loopback proxy host/port, and hot-swap-safe WebRTC `proxy_only_if_behind_proxy` whenever `relay_port > 0`) into `CAMOU_PREFS_1..N` (`<= 2048` bytes).
    * **Opt-in Debug:** Only passes `--remote-debugging-port <port>` (bound loopback BiDi endpoint) when `enable_debug == true`.
 
 2. **`adryfish/fingerprint-chromium` — `src/engine/chromium.rs`:**
    * Resolves `chrome` / `chromium` (Linux) or `chrome.exe` (Windows) from `data/cores/chromium/<version>/`.
-   * Passes `--user-data-dir=<abs_profile_dir>`, `--fingerprint=<seed>`, `--fingerprint-platform=<os>`, `--fingerprint-brand=<brand>`, `--class=camou-prof-<id>` (Linux).
-   * When proxied: passes `--proxy-server=http://127.0.0.1:<relay_port>` (or `socks5://...`) and `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"` to guarantee zero local DNS leaks.
+   * Passes `--user-data-dir=<abs_profile_dir>`, `--fingerprint=<seed>`, `--fingerprint-platform=<os>`, `--fingerprint-platform-version=<ver>`, `--fingerprint-brand=<brand>`, `--fingerprint-brand-version=<ver>`, `--fingerprint-memory=<gb>`, `--timezone=<tz>`, `--lang=<bcp47>`, plain BCP-47 `--accept-lang=<tags>` (sanitized with zero `;q=...` weights), clamped `--window-size=<w>,<h>`, and `--class=camou-prof-<id>` (Linux). Under Linux, exports `LANG` and `LC_ALL` (`bcp47_to_posix_utf8`) so ICU/`Intl` matches `--lang`.
+   * When proxied/relayed: passes `--proxy-server=http://127.0.0.1:<relay_port>` (or `socks5://...`), `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`, and **both** `--webrtc-ip-handling-policy=disable_non_proxied_udp` (Chromium 150+) & `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` (Chromium 132–149).
    * **Opt-in Debug:** Only passes `--remote-debugging-port=<ephemeral_port>` when `enable_debug == true`.
 
 ---
@@ -167,18 +169,18 @@ See [ADR-0001](docs/adr/0001-local-proxy-relay.md).
 ```mermaid
 flowchart LR
     Browser["Browser Profile<br/>(Camoucat / Chromium)"]
-    Relay["LocalProxyRelay<br/>127.0.0.1:&lt;port&gt;<br/>(No Auth Required)"]
-    Upstream["Upstream Proxy<br/>(HTTP / SOCKS5 + user:pass)"]
+    Relay["LocalProxyRelay<br/>127.0.0.1:&lt;port&gt; (Cap: 256)<br/>(No Auth Required)"]
+    Upstream["Upstream Proxy<br/>(HTTP / HTTPS TLS / SOCKS5 + Auth)"]
     Target["Destination Site"]
 
     Browser -->|"HTTP CONNECT / SOCKS5<br/>(no credentials in argv/prefs)"| Relay
-    Relay -->|"Injects Proxy-Authorization<br/>or RFC 1929 User/Pass Auth"| Upstream
+    Relay -->|"Proxy-Authorization / tokio-rustls TLS<br/>or RFC 1929 User/Pass Auth"| Upstream
     Upstream -->|"Encrypted TLS Tunnel"| Target
 ```
 
-* **Credential Isolation:** Upstream credentials stay in memory inside `camoufox-manager` and never appear in process command lines (`ps aux` / Task Manager), `prefs.js`, or Chromium flags.
-* **Hot-Swap:** Each relay holds an `Arc<RwLock<UpstreamProxy>>`. Updating a profile's proxy swaps the upstream target for all subsequent connections without restarting the browser.
-* **Leak Prevention:** Local DNS resolution is blocked on Chromium via `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"` and forced through SOCKS/proxy on Camoucat (`network.proxy.socks_remote_dns = true`), paired with WebRTC ICE proxy-only constraints.
+* **Credential Isolation & HTTPS Proxy TLS:** Upstream credentials stay in memory inside `camoufox-manager` and never appear in process command lines (`ps aux` / Task Manager), `prefs.js`, or Chromium flags. `ProxyProtocol::Https` upstreams wrap the proxy hop in `tokio-rustls` + `webpki-roots` TLS so `Proxy-Authorization` headers and target hostnames are encrypted in transit.
+* **Connection Caps, Fast Cancellation & Hot-Swap:** Enforces `MAX_ACTIVE_CONNECTIONS = 256`, anti-slowloris `timeout_at` header deadlines, and `tokio::select!` shutdown cancellation across pre-tunnel handshakes. Each relay holds an `Arc<RwLock<UpstreamProxy>>` for zero-restart upstream hot-swap.
+* **Leak Prevention:** Local DNS resolution is blocked on Chromium via `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"` and forced through SOCKS/proxy on Camoucat (`network.proxy.socks_remote_dns = true`), paired with dual Chromium WebRTC flags and hot-swap-safe Camoucat WebRTC ICE prefs.
 
 ---
 
@@ -199,10 +201,10 @@ flowchart TD
     Enc -->|No| Plain["5b. Write plain .zip archive to data/backups/"]
 ```
 
-* **Restore (`Full` vs `Merge`):**
-  1. Validates `confirm: true` and stops running profiles (or affected profiles in Merge mode).
-  2. Decrypts AES-256-GCM payload (if encrypted) and reads `manifest.json` (`schema_version`, `source_os`, `created_at`, `profiles`).
-  3. Extracts profile directories to relative `data/profiles/<id>/` paths and merges or atomically swaps `data/manager.db`.
+* **Restore (`Full` vs `Merge`) & Safety Caps:**
+  1. Validates `confirm: true`, stops target profiles, decrypts `.cfbak` (if encrypted), and enforces decompression zip-bomb caps (`16 MiB` metadata, `100,000` entries, `4 GiB` total extracted bytes) plus Zip Slip and `validate_safe_profile_id` path containment.
+  2. **`RestoreMode::Merge`:** Checks `validate_safe_profile_id`, remaps colliding profile UUIDs, and requires an exact 5-field `(protocol, host, port, username, password)` match before reusing an existing proxy ID.
+  3. **`RestoreMode::Full`:** Writes a `pre-restore-*.db` safety snapshot, stages profile dirs under `.restore-stage-<uuid>` with rollback cleanup, and executes all DB deletes & inserts atomically inside a single SQLite transaction (`Database::apply_full_restore_tx(&plan)`) so any mid-restore FK/constraint failure leaves live data 100% untouched.
   4. **Host Core Preservation (`RestoreMode::Full`):** Checks `core_binary_exists_on_host` to preserve valid local host `core_versions` (and their active selection), prunes foreign/missing core rows from the archive, and re-runs `core_manager::discover_installed_cores` so local system/cache cores remain active after cross-machine full restores.
   5. If `manifest.source_os != current_os` and per-profile `cookies/<profile_id>.json` entries are present, schedules or executes cookie re-import on Chromium profiles so active sessions survive Linux ↔ Windows transfers.
 
@@ -212,17 +214,17 @@ flowchart TD
 
 Handling ~1.34 GB browser core archives reliably on both Linux and Windows requires a 5-stage transactional pipeline (`src/core_manager.rs`):
 
-1. **Metadata Check (ETag & Tokenized OS Matching):** Queries GitHub Releases with cached `If-None-Match` (`ETag`) and optional `GITHUB_TOKEN` env var to avoid anonymous 60 req/hr rate limits. Matches platform archives via delimited tokens (`asset_tokens`, explicitly excluding `darwin`/`macos` on Windows and Linux so `"darwin"` can never falsely match `"win"`).
-2. **Resumable Streaming Download:** Streams directly to sibling `data/cores/<engine>/<version>.download` using HTTP `Range` headers for resume; reports progress via `GET /api/cores/tasks/:task_id`.
-3. **Cryptographic Verification:** Computes incremental SHA-256 during/after download and compares against release checksum metadata (`version.json` / `.sha256`). Aborts and cleans `<version>.download` / `<version>.tmp/` on mismatch.
-4. **Safe Extraction, Atomic Swap & Rollback:** Extracts into sibling `data/cores/<engine>/<version>.tmp/` (`extract_tar_safe` preserves validated internal relative symlinks on Unix while rejecting absolute or root-escaping symlinks and Zip Slip paths), verifies executable exists, then atomically renames into `data/cores/<engine>/<version>/`. Existing active version remains intact for instant rollback (critical on Windows where running `.exe` files are locked).
-5. **Smart UA Sync (`src/fingerprint.rs`):** When activating a new core version for profiles with `core_policy = "auto"`, updates ONLY the browser version tokens in `user_agent` (e.g., `Firefox/158.0` → `Firefox/159.0`, `rv:158.0` → `rv:159.0`, `Chrome/134.0.0.0` → `Chrome/135.0.0.0` + `Sec-CH-UA` brand version) while **strictly preserving** WebGL vendor/renderer, canvas noise seed, screen geometry, CPU/memory, fonts, and OS platform. Profiles with `core_policy = "pin"` are never modified.
+1. **Metadata Check (ETag & Tokenized OS Matching):** Queries GitHub Releases with cached `If-None-Match` (`ETag`) and optional `GITHUB_TOKEN` env var to avoid anonymous 60 req/hr rate limits. Matches platform archives via delimited tokens (`asset_tokens`, explicitly excluding `darwin`/`macos` on Windows and Linux so `"darwin"` can never falsely match `"win"`), with deterministic semver discovery sorting and same-engine concurrent install lock (`409 Conflict`).
+2. **Resumable Streaming Download:** Streams directly to sibling `data/cores/<engine>/<version>.download` using HTTP `Range` headers (auto-recovering on HTTP `416` stale downloads) with a `60s` per-chunk read timeout and bounded finished task retention (`64` entries in `core_tasks`); reports progress via `GET /api/cores/tasks/:task_id`.
+3. **Cryptographic Verification:** Computes incremental SHA-256 during/after download and compares against release checksum metadata (`version.json` / `.sha256`). Aborts and cleans `<version>.download` / `<version>.tmp/` on mismatch or extraction failure.
+4. **Safe Extraction, Atomic Swap & Rollback:** Extracts into sibling `data/cores/<engine>/<version>.tmp/` (`extract_tar_safe` checks `ensure_no_symlink_ancestors` and preserves validated internal relative symlinks on Unix while rejecting absolute or root-escaping symlinks and Zip Slip paths), verifies executable exists, then atomically renames into `data/cores/<engine>/<version>/` (preserving dotted-version `.old` siblings safely). Existing active version remains intact for instant rollback (critical on Windows where running `.exe` files are locked).
+5. **Smart UA Sync (`src/fingerprint.rs`):** Runs both on core activation (for `core_policy = "auto"` profiles) and on every launch (`service::launch_profile`), updating ONLY browser version tokens in `user_agent` and `Sec-CH-UA` / `--fingerprint-brand-version` while **strictly preserving** WebGL vendor/renderer, canvas noise seed, screen geometry, CPU/memory, fonts, and OS platform.
 
 ---
 
 ## 8. MCP Server & Local Security Model
 
-`camoufox-manager` exposes identical MCP tools over two transports (`src/mcp.rs`):
+`camoufox-manager` exposes identical MCP tools over two transports (`src/mcp.rs`), enforcing `MAX_MCP_BATCH_SIZE = 64` (returning JSON-RPC `-32600` on oversized batches) and strict JSON-RPC `-32700`/`-32600` parse & notification-`id` compliance:
 
 | Aspect | Stdio Mode (`camoufox-manager --mcp`) | Streamable HTTP Mode (`POST /mcp`) |
 | :--- | :--- | :--- |

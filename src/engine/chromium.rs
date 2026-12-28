@@ -284,14 +284,24 @@ impl BrowserEngine for ChromiumEngine {
             }
         }
 
-        let mut env = HashMap::new();
-        #[cfg(target_os = "linux")]
-        if let Some(posix_locale) = bcp47_to_posix_utf8(&effective_lang) {
-            // Sync ICU/Intl locale on Linux so Intl.DateTimeFormat / NumberFormat / Date().toString()
-            // match `--lang` instead of leaking host LANG / LC_TIME.
-            env.insert("LANG".to_string(), posix_locale.clone());
-            env.insert("LC_ALL".to_string(), posix_locale);
-        }
+        let env = {
+            #[cfg(target_os = "linux")]
+            {
+                let mut map = HashMap::new();
+                if let Some(posix_locale) = bcp47_to_posix_utf8(&effective_lang) {
+                    // Sync ICU/Intl locale on Linux so Intl.DateTimeFormat / NumberFormat / Date().toString()
+                    // match `--lang` instead of leaking host LANG / LC_TIME.
+                    map.insert("LANG".to_string(), posix_locale.clone());
+                    map.insert("LC_ALL".to_string(), posix_locale);
+                }
+                map
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = effective_lang;
+                HashMap::new()
+            }
+        };
 
         Ok(LaunchSpec {
             executable,

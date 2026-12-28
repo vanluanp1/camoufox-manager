@@ -33,7 +33,7 @@ camoufox-manager/
 │   ├── synchronizer.rs               # Opt-in Master->Slave sync (CDP no Runtime.enable / BiDi w/ session.end + jitter)
 │   └── backup.rs                     # VACUUM INTO + cache filter + AES-256-GCM (.cfbak) + cross-OS cookies + host core preserve
 ├── web/{index.html,style.css,app.js} # Vanilla HTML/CSS/JS embedded via rust-embed (NO npm build!)
-├── docs/                             # PROTOCOL_NOTES.md, TROUBLESHOOTING.md, adr/0001..0004
+├── docs/                             # PROTOCOL_NOTES.md, TROUBLESHOOTING.md, README.vi.md, adr/0001..0005
 ├── .agent/rules/rust-conventions.md  # Mandatory Rust + egui/eframe coding standards
 └── .github/workflows/release.yml     # Linux (with GUI apt deps) + Windows CI & release builds
 ```
@@ -48,12 +48,12 @@ cargo clippy --all-targets -- -D warnings -D clippy::print_stdout
 cargo test
 ```
 
-* Zero warnings allowed. Current baseline: **139/139 tests passing** on Linux (`138` lib + `1` bin), including `gui::theme::tests::all_gui_source_non_ascii_glyphs_are_supported_by_noto_sans` (scans all `src/gui/*.rs` against embedded Noto Sans TTF `cmap`s).
+* Zero warnings allowed on BOTH `ubuntu-latest` and `windows-latest` (`#[cfg(target_os = ...)]` blocks MUST NOT leave unused `mut`/assignments on the other OS!). Current baseline: **139/139 tests passing** on Linux (`138` lib + `1` bin), including `gui::theme::tests::all_gui_source_non_ascii_glyphs_are_supported_by_noto_sans` (scans all `src/gui/*.rs` against embedded Noto Sans TTF `cmap`s).
 * Every new module or bugfix MUST add offline unit tests.
 
 ## 3. Non-Negotiable Architectural Invariants
 
-Do **NOT** violate or "simplify away" these design choices (see `docs/adr/0001..0004`):
+Do **NOT** violate or "simplify away" these design choices (see `docs/adr/0001..0005`):
 
 1. **NO `println!` / `print!` anywhere in `src/`:** `--mcp` owns `stdout`. Log only via `tracing` to `stderr` + `data/logs/app.jsonl` (`build.rs` is the sole `#![allow(clippy::print_stdout)]` exception).
 2. **Opt-in debug ports, flag-injection & fingerprint integrity (`adr/0002`):** Normal launch MUST NOT open debug ports. Validate `start_url` (`http://`/`https://`/`about:blank`, no leading `-`) and `extra_args` (block profile/proxy/WebRTC overrides incl. `--webrtc-ip-handling-policy`/`--disable-non-proxied-udp` and `--remote-debugging*` when `enable_debug == false`) in both `service` and `engine`. Enforce `service::validate_profile_fingerprint` on `create_profile`/`update_profile` (engine/OS coherence + valid `GeoLocation`, screen, `DPR`, `CPU`, `color_depth`).
@@ -61,7 +61,7 @@ Do **NOT** violate or "simplify away" these design choices (see `docs/adr/0001..
 4. **Relative paths in SQLite & exe-anchored `AppPaths::detect()`:** Store only `data/`-relative paths in DB. Anchor `AppPaths::detect()` via `CAMOUFOX_DATA_DIR` > `current_exe()` (`target/{release,debug}` -> repo; standalone -> `exe_dir`) > `current_dir()` so KDE `.desktop` launches never create stray `~/data/`.
 5. **Local Proxy Relay (`adr/0001`) & atomic `LaunchGuard`:** Route all proxied profiles through per-profile `127.0.0.1:0` relays (`MAX_ACTIVE_CONNECTIONS=256`, `tokio::select!` handshake cancel, slowloris `timeout_at`, zero credentials in CLI/prefs/logs). Guard launches with `AppState::launching_profiles` RAII `LaunchGuard` (`409 Conflict` on concurrent double-launch).
 6. **Atomic Backups, Zip-Bomb Caps & Host-Core Preservation (`adr/0003`):** Snapshot SQLite via `VACUUM INTO`, strip engine caches, encrypt with AES-256-GCM + Argon2id (`.cfbak`), bundle `cookies/<profile_id>.json`, enforce decompression caps (`16 MiB` metadata, `100k` entries, `4 GiB` extracted), `validate_safe_profile_id` + 5-field proxy match on Merge, atomic `Database::apply_full_restore_tx`, and host `core_versions` preservation/re-discovery.
-7. **Fingerprint Coherence, Launch-Time `smart_ua_sync` & Linux Font/Locale/Wayland Safety:** Chunk `CAMOU_CONFIG_1..N`/`CAMOU_PREFS_1..N` at `<= 2048B` UTF-8 boundaries (direct spawn, strict `String`/`bool`/`i32`). Run `fingerprint::smart_ua_sync` in `service::launch_profile` right after `resolve_core_for_profile` (exact binary ↔ UA ↔ `--fingerprint-brand-version` alignment; `DEFAULT_CHROMIUM_MAJOR = 150`, `MACOS_HW_CONCURRENCY_POOL = &[8, 10, 12, 16]`). Camoucat Linux generates per-profile `FONTCONFIG_FILE` (`camoucat-fonts.conf`), sets `intl.locale.requested`/`intl.accept_languages`, clamps `-width`/`-height`, keeps WebRTC proxy-only prefs `true` when `relay_port > 0`, syncs/clears `webrtc:ipv4`/`ipv6`, and sets `--class`/`--name`/`MOZ_APP_REMOTINGNAME` (+ KWin `MaximizeArea`). Chromium strips `;q=...` from `--accept-lang`, emits BOTH `--webrtc-ip-handling-policy` & `--force-webrtc-ip-handling-policy`, `--fingerprint-memory`, clamped `--window-size`, and Linux `LANG`/`LC_ALL`.
+7. **Fingerprint Coherence, Launch-Time `smart_ua_sync` & Linux Font/Locale/Wayland Safety (`adr/0005`):** Chunk `CAMOU_CONFIG_1..N`/`CAMOU_PREFS_1..N` at `<= 2048B` UTF-8 boundaries (direct spawn, strict `String`/`bool`/`i32`). Run `fingerprint::smart_ua_sync` in `service::launch_profile` right after `resolve_core_for_profile` (exact binary ↔ UA ↔ `--fingerprint-brand-version` alignment; `DEFAULT_CHROMIUM_MAJOR = 150`, `MACOS_HW_CONCURRENCY_POOL = &[8, 10, 12, 16]`). Camoucat Linux generates per-profile `FONTCONFIG_FILE` (`camoucat-fonts.conf`), sets `intl.locale.requested`/`intl.accept_languages`, clamps `-width`/`-height`, keeps WebRTC proxy-only prefs `true` when `relay_port > 0`, syncs/clears `webrtc:ipv4`/`ipv6`, and sets `--class`/`--name`/`MOZ_APP_REMOTINGNAME` (+ KWin `MaximizeArea`). Chromium strips `;q=...` from `--accept-lang`, emits BOTH `--webrtc-ip-handling-policy` & `--force-webrtc-ip-handling-policy`, `--fingerprint-memory`, clamped `--window-size`, and Linux `LANG`/`LC_ALL`.
 8. **Native GUI Wayland VSync, port fallback & Noto Sans glyphs (`adr/0004`):** Disable `vsync` on Linux Wayland (`src/gui/mod.rs`); never block `update()`; keep GUI port fallback (`8765 -> 8766..8785 -> :0`, strict in `--headless`); prune ghost selections & scope bulk actions to visible rows; keep `all_gui_source_non_ascii_glyphs_are_supported_by_noto_sans` green; keep `web/` zero-NPM (`rust-embed`).
 9. **Local security, MCP batch cap & secret redaction:** Bind `127.0.0.1`, enforce `Host`/`Origin` + `Bearer` (`data/auth.token`), enforce `MAX_MCP_BATCH_SIZE = 64` (`-32600`), require `confirm: true` on destructive MCP calls, and redact proxy secrets + tokens in all logs/diagnostics.
 
