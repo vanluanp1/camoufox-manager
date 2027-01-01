@@ -235,6 +235,7 @@ pub mod service {
     use std::fs;
     use std::net::Ipv6Addr;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use serde_json::{json, Value};
     use url::Url;
@@ -306,6 +307,24 @@ pub mod service {
         Ok(map)
     }
 
+    const LAUNCH_GEOIP_CHECK_TIMEOUT: Duration = Duration::from_secs(6);
+
+    fn proxy_has_geo_data(proxy: &Proxy) -> bool {
+        proxy
+            .timezone
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || proxy
+                .country
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || proxy
+                .exit_ip
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || (proxy.latitude.is_some() && proxy.longitude.is_some())
+    }
+
     fn apply_proxy_geo_if_available(fp: &mut crate::models::FingerprintConfig, proxy: &Proxy) {
         let geo = match (proxy.latitude, proxy.longitude) {
             (Some(lat), Some(lon)) => Some(GeoLocation {
@@ -322,6 +341,97 @@ pub mod service {
             proxy.timezone.as_deref(),
             proxy.exit_ip.as_deref(),
         );
+    }
+
+    /// Ensure an attached proxy's GeoIP / timezone / exit IP is freshly checked (when unchecked,
+    /// missing timezone/exit IP, or `force_recheck` is enabled for rotating proxies) and synced
+    /// into `profile.fingerprint` right before launching the browser.
+    ///
+    /// Live proxy checks are bounded by `check_timeout` and never block or abort profile launch
+    /// if the proxy check fails or times out.
+    pub(crate) async fn sync_proxy_geo_before_launch(
+        state: &AppState,
+        profile: &mut Profile,
+        proxy: &mut Proxy,
+        force_recheck: bool,
+        check_timeout: Duration,
+    ) -> bool {
+        let needs_initial_check = proxy.status == ProxyStatus::Unchecked
+            || proxy
+                .timezone
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            || proxy.exit_ip.as_deref().is_none_or(|s| s.trim().is_empty());
+
+        if needs_initial_check || force_recheck {
+            match tokio::time::timeout(
+                check_timeout,
+                proxy_checker::check_proxy(proxy, state.paths.geoip_path.as_deref()),
+            )
+            .await
+            {
+                Ok(update) => {
+                    if update.status == ProxyStatus::Live {
+                        if let Err(err) = state.db.update_proxy_check_result(&proxy.id, &update) {
+                            tracing::warn!(
+                                profile_id = %profile.id,
+                                proxy_id = %proxy.id,
+                                error = %err,
+                                "failed to persist pre-launch proxy GeoIP check result"
+                            );
+                        } else if let Ok(Some(reloaded)) = state.db.get_proxy(&proxy.id) {
+                            *proxy = reloaded;
+                        }
+                    } else {
+                        tracing::warn!(
+                            profile_id = %profile.id,
+                            proxy_id = %proxy.id,
+                            status = %update.status,
+                            "pre-launch proxy GeoIP check did not succeed; continuing with cached proxy metadata"
+                        );
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        profile_id = %profile.id,
+                        proxy_id = %proxy.id,
+                        timeout_ms = check_timeout.as_millis() as u64,
+                        "pre-launch proxy GeoIP check timed out; continuing with cached proxy metadata"
+                    );
+                }
+            }
+        }
+
+        if !proxy_has_geo_data(proxy) {
+            return false;
+        }
+
+        let before = serde_json::to_string(&profile.fingerprint).ok();
+        apply_proxy_geo_if_available(&mut profile.fingerprint, proxy);
+        let after = serde_json::to_string(&profile.fingerprint).ok();
+
+        if before != after {
+            profile.updated_at = now_rfc3339();
+            if let Err(err) = state.db.update_profile(profile) {
+                tracing::warn!(
+                    profile_id = %profile.id,
+                    proxy_id = %proxy.id,
+                    error = %err,
+                    "failed to persist pre-launch proxy GeoIP sync for profile"
+                );
+            } else {
+                tracing::debug!(
+                    profile_id = %profile.id,
+                    proxy_id = %proxy.id,
+                    timezone = %profile.fingerprint.timezone,
+                    locale = %profile.fingerprint.locale,
+                    "synced profile fingerprint with proxy GeoIP before launch"
+                );
+            }
+            return true;
+        }
+
+        false
     }
 
     pub async fn list_profile_views(
@@ -1030,10 +1140,26 @@ pub mod service {
         let user_data_dir = state.paths.resolve_rel(&profile.user_data_rel_path)?;
         fs::create_dir_all(&user_data_dir)?;
 
-        let upstream_proxy = match &profile.proxy_id {
+        let mut upstream_proxy = match &profile.proxy_id {
             Some(pid) => state.db.get_proxy(pid)?,
             None => None,
         };
+
+        if let Some(ref mut proxy) = upstream_proxy {
+            let force_rotating_check = state
+                .db
+                .get_app_settings()
+                .map(|s| s.auto_sync_geoip_on_launch)
+                .unwrap_or(false);
+            let _ = sync_proxy_geo_before_launch(
+                &state,
+                &mut profile,
+                proxy,
+                force_rotating_check,
+                LAUNCH_GEOIP_CHECK_TIMEOUT,
+            )
+            .await;
+        }
 
         // Always start a per-profile local loopback proxy relay so both authenticated proxies
         // AND live hot-swap (Direct <-> Proxy) work without browser restarts.
@@ -2293,5 +2419,340 @@ mod tests {
         assert_eq!(synced_camou.fingerprint.webgl_renderer, camou_renderer);
         assert_eq!(synced_camou.fingerprint.screen_width, camou_w);
         assert_eq!(synced_camou.fingerprint.screen_height, camou_h);
+    }
+
+    #[test]
+    fn app_settings_deserializes_legacy_json_without_auto_sync_geoip_on_launch() {
+        let legacy_json = r#"{
+            "auto_update_cores": true,
+            "auto_backup_enabled": false,
+            "auto_backup_keep": 7,
+            "default_grid_cols": 3,
+            "default_grid_rows": 2,
+            "default_grid_gap": 10,
+            "default_jitter_min_ms": 25,
+            "default_jitter_max_ms": 95,
+            "default_click_jitter_px": 4,
+            "bind_port": 8765
+        }"#;
+        let parsed: crate::models::AppSettings =
+            serde_json::from_str(legacy_json).expect("legacy AppSettings JSON must deserialize");
+        assert!(parsed.auto_update_cores);
+        assert_eq!(parsed.auto_backup_keep, 7);
+        assert!(!parsed.auto_sync_geoip_on_launch);
+        assert!(!crate::models::AppSettings::default().auto_sync_geoip_on_launch);
+    }
+
+    #[tokio::test]
+    async fn launch_profile_auto_syncs_checked_proxy_geoip_and_handles_dead_unchecked_proxy() {
+        use std::time::Duration;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut paths = crate::config::AppPaths::from_root(tmp.path().to_path_buf());
+        paths.system_camoucat_cache = None;
+        paths.ensure_dirs().expect("dirs");
+        let db = crate::db::Database::open_in_memory().expect("db");
+        let state = std::sync::Arc::new(crate::config::AppState::from_parts(
+            paths,
+            db,
+            "tok".to_string(),
+        ));
+
+        let now = crate::models::now_rfc3339();
+
+        // Seed non-executable stub cores for Camoucat and Chromium so launch_profile runs
+        // end-to-end through pre-launch proxy GeoIP sync without spawning a real browser.
+        let camou_ver = "159.0-beta.48-712e6b1c";
+        let camou_dir = state.paths.cores_dir.join("camoucat").join(camou_ver);
+        std::fs::create_dir_all(&camou_dir).expect("mkdir camou");
+        #[cfg(windows)]
+        let camou_bin_name = "camoucat.exe";
+        #[cfg(not(windows))]
+        let camou_bin_name = "camoucat";
+        let camou_bin = camou_dir.join(camou_bin_name);
+        std::fs::write(&camou_bin, b"non-executable-stub").expect("write camou stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&camou_bin, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        state
+            .db
+            .upsert_core_version(&crate::models::CoreVersion {
+                id: None,
+                engine: EngineType::Camoucat,
+                version: camou_ver.to_string(),
+                channel: "managed".to_string(),
+                rel_path: format!("cores/camoucat/{camou_ver}"),
+                binary_rel_path: format!("cores/camoucat/{camou_ver}/{camou_bin_name}"),
+                sha256: None,
+                size_bytes: 19,
+                is_active: true,
+                installed_at: now.clone(),
+                metadata: serde_json::json!({}),
+            })
+            .expect("upsert camou");
+        state
+            .db
+            .set_active_core(EngineType::Camoucat, camou_ver)
+            .expect("activate camou");
+
+        let chrom_ver = "150.0.7871.186";
+        let chrom_dir = state.paths.cores_dir.join("chromium").join(chrom_ver);
+        std::fs::create_dir_all(&chrom_dir).expect("mkdir chrom");
+        #[cfg(windows)]
+        let chrom_bin_name = "chrome.exe";
+        #[cfg(not(windows))]
+        let chrom_bin_name = "chrome";
+        let chrom_bin = chrom_dir.join(chrom_bin_name);
+        std::fs::write(&chrom_bin, b"non-executable-stub").expect("write chrom stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&chrom_bin, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        state
+            .db
+            .upsert_core_version(&crate::models::CoreVersion {
+                id: None,
+                engine: EngineType::Chromium,
+                version: chrom_ver.to_string(),
+                channel: "managed".to_string(),
+                rel_path: format!("cores/chromium/{chrom_ver}"),
+                binary_rel_path: format!("cores/chromium/{chrom_ver}/{chrom_bin_name}"),
+                sha256: None,
+                size_bytes: 19,
+                is_active: true,
+                installed_at: now.clone(),
+                metadata: serde_json::json!({}),
+            })
+            .expect("upsert chrom");
+        state
+            .db
+            .set_active_core(EngineType::Chromium, chrom_ver)
+            .expect("activate chrom");
+
+        // 1. Checked JP proxy (`Asia/Tokyo`, `JP`, `203.0.113.88`) attached to both Camoucat
+        //    and Chromium profiles whose fingerprints currently have stale `America/Los_Angeles`.
+        let jp_proxy = crate::models::Proxy {
+            id: "px-jp-live".to_string(),
+            name: "Tokyo Live".to_string(),
+            protocol: crate::models::ProxyProtocol::Socks5,
+            host: "198.51.100.88".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            status: crate::models::ProxyStatus::Live,
+            exit_ip: Some("203.0.113.88".to_string()),
+            country: Some("JP".to_string()),
+            region: Some("Tokyo".to_string()),
+            city: Some("Tokyo".to_string()),
+            timezone: Some("Asia/Tokyo".to_string()),
+            latitude: Some(35.6762),
+            longitude: Some(139.6503),
+            latency_ms: Some(32),
+            last_checked_at: Some(now.clone()),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        state.db.create_proxy(&jp_proxy).expect("create jp proxy");
+
+        // Create Camoucat profile first without proxy, set stale LA timezone, then link proxy directly in DB
+        // (simulating stale fingerprint imported/restored or proxy updated out-of-band).
+        let mut camou_fp = fingerprint::generate_fingerprint(
+            EngineType::Camoucat,
+            crate::models::OsTarget::Windows,
+            Some(camou_ver),
+        );
+        camou_fp.timezone = "America/Los_Angeles".to_string();
+        camou_fp.locale = "en-US".to_string();
+        if let Some(ref mut c) = camou_fp.camoucat {
+            c.config.insert(
+                "timezone".into(),
+                serde_json::Value::String("America/Los_Angeles".to_string()),
+            );
+        }
+        let camou_view = service::create_profile(
+            &state,
+            crate::models::CreateProfileReq {
+                name: "JP Camou Launch Sync".to_string(),
+                engine: EngineType::Camoucat,
+                os_target: Some(crate::models::OsTarget::Windows),
+                core_policy: Some(crate::models::CorePolicy::Auto),
+                pinned_core_version: None,
+                fingerprint: Some(camou_fp),
+                proxy_id: None,
+                group_name: None,
+                tags: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect("create camou profile");
+        let mut camou_prof = state
+            .db
+            .get_profile_required(&camou_view.profile.id)
+            .expect("get camou");
+        camou_prof.proxy_id = Some(jp_proxy.id.clone());
+        state.db.update_profile(&camou_prof).expect("link jp proxy");
+
+        let _ = service::launch_profile(
+            std::sync::Arc::clone(&state),
+            &camou_prof.id,
+            crate::models::LaunchProfileReq::default(),
+        )
+        .await
+        .expect_err("non-executable stub must not spawn");
+
+        let synced_camou = state
+            .db
+            .get_profile_required(&camou_prof.id)
+            .expect("reload camou");
+        assert_eq!(synced_camou.fingerprint.timezone, "Asia/Tokyo");
+        assert_eq!(synced_camou.fingerprint.locale, "ja-JP");
+        assert_eq!(
+            synced_camou.fingerprint.webrtc_ipv4.as_deref(),
+            Some("203.0.113.88")
+        );
+        let camou_cfg = &synced_camou
+            .fingerprint
+            .camoucat
+            .as_ref()
+            .expect("camoucat")
+            .config;
+        assert_eq!(
+            camou_cfg.get("timezone").and_then(|v| v.as_str()),
+            Some("Asia/Tokyo")
+        );
+        assert_eq!(
+            camou_cfg.get("webrtc:ipv4").and_then(|v| v.as_str()),
+            Some("203.0.113.88")
+        );
+
+        // Same launch-time sync check for Chromium profile.
+        let mut chrom_fp = fingerprint::generate_fingerprint(
+            EngineType::Chromium,
+            crate::models::OsTarget::Windows,
+            Some(chrom_ver),
+        );
+        chrom_fp.timezone = "America/Los_Angeles".to_string();
+        chrom_fp.locale = "en-US".to_string();
+        if let Some(ref mut chr) = chrom_fp.chromium {
+            chr.timezone = "America/Los_Angeles".to_string();
+            chr.lang = "en-US".to_string();
+        }
+        let chrom_view = service::create_profile(
+            &state,
+            crate::models::CreateProfileReq {
+                name: "JP Chromium Launch Sync".to_string(),
+                engine: EngineType::Chromium,
+                os_target: Some(crate::models::OsTarget::Windows),
+                core_policy: Some(crate::models::CorePolicy::Auto),
+                pinned_core_version: None,
+                fingerprint: Some(chrom_fp),
+                proxy_id: None,
+                group_name: None,
+                tags: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect("create chrom profile");
+        let mut chrom_prof = state
+            .db
+            .get_profile_required(&chrom_view.profile.id)
+            .expect("get chrom");
+        chrom_prof.proxy_id = Some(jp_proxy.id.clone());
+        state.db.update_profile(&chrom_prof).expect("link jp proxy");
+
+        let _ = service::launch_profile(
+            std::sync::Arc::clone(&state),
+            &chrom_prof.id,
+            crate::models::LaunchProfileReq::default(),
+        )
+        .await
+        .expect_err("non-executable stub must not spawn");
+
+        let synced_chrom = state
+            .db
+            .get_profile_required(&chrom_prof.id)
+            .expect("reload chrom");
+        assert_eq!(synced_chrom.fingerprint.timezone, "Asia/Tokyo");
+        assert_eq!(synced_chrom.fingerprint.locale, "ja-JP");
+        assert_eq!(
+            synced_chrom.fingerprint.webrtc_ipv4.as_deref(),
+            Some("203.0.113.88")
+        );
+        let chr_cfg = synced_chrom.fingerprint.chromium.as_ref().expect("chr");
+        assert_eq!(chr_cfg.timezone, "Asia/Tokyo");
+        assert_eq!(chr_cfg.lang, "ja-JP");
+
+        // 2. Unchecked proxy pointing to an unreachable closed loopback port fails/times out
+        //    gracefully without crashing or aborting launch.
+        let closed_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+
+        let mut dead_proxy = crate::models::Proxy {
+            id: "px-dead-local".to_string(),
+            name: "Dead Unchecked Local".to_string(),
+            protocol: crate::models::ProxyProtocol::Http,
+            host: "127.0.0.1".to_string(),
+            port: closed_port,
+            username: None,
+            password: None,
+            status: crate::models::ProxyStatus::Unchecked,
+            exit_ip: None,
+            country: None,
+            region: None,
+            city: None,
+            timezone: None,
+            latitude: None,
+            longitude: None,
+            latency_ms: None,
+            last_checked_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        state.db.create_proxy(&dead_proxy).expect("create dead");
+
+        let mut dead_prof = state
+            .db
+            .get_profile_required(&camou_prof.id)
+            .expect("reload for dead test");
+        dead_prof.proxy_id = Some(dead_proxy.id.clone());
+        state
+            .db
+            .update_profile(&dead_prof)
+            .expect("attach dead proxy");
+
+        // Direct helper check with snappy timeout verifies graceful non-fatal return.
+        let changed = service::sync_proxy_geo_before_launch(
+            &state,
+            &mut dead_prof,
+            &mut dead_proxy,
+            true,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(!changed);
+        assert_eq!(dead_prof.fingerprint.timezone, "Asia/Tokyo");
+
+        // Full launch_profile path also continues past the unreachable unchecked proxy
+        // (reaching spawn failure on the non-executable stub instead of failing on GeoIP check).
+        let err = service::launch_profile(
+            std::sync::Arc::clone(&state),
+            &dead_prof.id,
+            crate::models::LaunchProfileReq::default(),
+        )
+        .await
+        .expect_err("stub binary fails spawn, not geoip");
+        assert!(
+            !matches!(err, crate::error::AppError::NotFound(_)),
+            "expected spawn error after non-fatal proxy check, got {err:?}"
+        );
     }
 }

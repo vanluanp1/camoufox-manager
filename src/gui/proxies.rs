@@ -1,15 +1,15 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use eframe::egui::{self, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 
 use crate::models::{AddProxyReq, CheckProxyReq, ProxyPublic, ProxyStatus};
 use crate::service;
 
 use super::theme::{
     self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIGO, ACCENT_ROSE, BG_AMBER_SOFT,
-    BG_CYAN_SOFT, BG_EMERALD_SOFT, BG_INDIGO_SOFT, BG_ROSE_SOFT, BG_SLATE_SOFT, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_CARD, BG_CARD_HOVER, BG_CYAN_SOFT, BG_EMERALD_SOFT, BG_INDIGO_SOFT, BG_INPUT, BG_ROSE_SOFT,
+    BG_ROW_ALT, ROW_DIVIDER, STROKE_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
 };
 use super::{CamoufoxApp, GuiEvent};
 
@@ -35,146 +35,157 @@ pub struct ProxiesViewState {
     pub status_filter: ProxyStatusFilter,
     pub selected_ids: HashSet<String>,
     pub delete_confirm: Option<ProxyDeleteConfirm>,
+    pub show_add_drawer: bool,
+    pub add_drawer_initialized: bool,
 }
 
 impl CamoufoxApp {
     pub fn render_proxies_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        // Card 1: Bulk/Single Proxy Input
-        theme::card(ui, |ui| {
-            ui.label(theme::bold_text(
-                "Thêm Proxy (Đơn lẻ hoặc Hàng loạt)",
-                14.5,
-                TEXT_PRIMARY,
-            ));
-            ui.label(theme::muted_text(
-                "Hỗ trợ: host:port, host:port:user:pass, http://user:pass@host:port, socks5://user:pass@host:port (mỗi dòng 1 proxy). Local Proxy Relay tự xử lý xác thực.",
-                12.0,
-            ));
-            ui.add_space(6.0);
+        // Open inline Add Proxy drawer automatically ONLY when 0 proxies exist
+        if !self.proxies_ui.add_drawer_initialized {
+            self.proxies_ui.show_add_drawer = self.proxies.is_empty();
+            if !self.proxies.is_empty() {
+                self.proxies_ui.add_drawer_initialized = true;
+            }
+        }
 
-            ui.add(
-                egui::TextEdit::multiline(&mut self.proxies_ui.raw_input)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(
-                        "103.120.10.5:8080:myuser:mypass\nsocks5://user:pass@45.77.12.34:1080\nhttp://198.51.100.10:3128",
-                    ),
-            );
-
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let adding = self.adding_proxies;
-                    ui.add_enabled_ui(!adding, |ui| {
-                        let lbl = if adding {
-                            "Đang thêm..."
-                        } else {
-                            "+ Thêm Proxy"
-                        };
-                        if theme::primary_button(ui, lbl).clicked() {
-                            let raw = self.proxies_ui.raw_input.trim().to_string();
-                            if raw.is_empty() {
-                                self.push_toast(
-                                    theme::ToastKind::Warning,
-                                    "Vui lòng nhập ít nhất 1 dòng proxy.",
-                                );
-                            } else {
-                                self.spawn_add_proxies(ctx, raw);
-                            }
+        // Collapsible Add Proxy Drawer
+        if self.proxies_ui.show_add_drawer {
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold_text("Thêm Proxy mới", 14.0, TEXT_PRIMARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::ghost_button(ui, "Đóng").clicked() {
+                            self.proxies_ui.show_add_drawer = false;
+                            self.proxies_ui.add_drawer_initialized = true;
                         }
                     });
-                    if theme::ghost_button(ui, "Xóa ô nhập").clicked() {
-                        self.proxies_ui.raw_input.clear();
-                    }
                 });
-            });
-        });
-
-        ui.add_space(10.0);
-
-        // Toolbar: Search, Status Filter, Visible-Scoped Check Selected / Check All
-        let mut filtered: Vec<ProxyPublic> = Vec::new();
-        theme::card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                ui.label(theme::muted_text(
+                    "Mỗi dòng 1 proxy — hỗ trợ HTTP, HTTPS, SOCKS5 có hoặc không có tài khoản.",
+                    11.5,
+                ));
+                ui.add_space(6.0);
 
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.proxies_ui.search)
-                        .desired_width(240.0)
-                        .hint_text("Tìm host, IP, quốc gia, múi giờ..."),
+                    egui::TextEdit::multiline(&mut self.proxies_ui.raw_input)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("host:port:user:pass hoặc socks5://user:pass@host:port"),
                 );
 
-                egui::ComboBox::from_id_salt("proxy_status_filter_combo")
-                    .selected_text(match self.proxies_ui.status_filter {
-                        ProxyStatusFilter::All => "Tất cả trạng thái",
-                        ProxyStatusFilter::Live => "Live",
-                        ProxyStatusFilter::Dead => "Dead",
-                        ProxyStatusFilter::Unchecked => "Chưa kiểm tra",
-                    })
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.proxies_ui.status_filter,
-                            ProxyStatusFilter::All,
-                            "Tất cả trạng thái",
-                        );
-                        ui.selectable_value(
-                            &mut self.proxies_ui.status_filter,
-                            ProxyStatusFilter::Live,
-                            "Live",
-                        );
-                        ui.selectable_value(
-                            &mut self.proxies_ui.status_filter,
-                            ProxyStatusFilter::Dead,
-                            "Dead",
-                        );
-                        ui.selectable_value(
-                            &mut self.proxies_ui.status_filter,
-                            ProxyStatusFilter::Unchecked,
-                            "Chưa kiểm tra",
-                        );
-                    });
-
-                filtered = filter_proxies(
-                    &self.proxies,
-                    &self.proxies_ui.search,
-                    self.proxies_ui.status_filter,
-                );
-                let visible_selected_ids =
-                    visible_selected_proxy_ids(&filtered, &self.proxies_ui.selected_ids);
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let checking = self.checking_proxies;
-                    let selected_count = visible_selected_ids.len();
-
-                    ui.add_enabled_ui(!checking && !self.proxies.is_empty(), |ui| {
-                        let check_all_label = if checking {
-                            "Đang kiểm tra..."
-                        } else {
-                            "Check tất cả"
-                        };
-                        if theme::primary_button(ui, check_all_label).clicked() {
-                            self.spawn_check_proxies(ctx, Vec::new());
-                        }
-                    });
-
-                    ui.add_enabled_ui(!checking && selected_count > 0, |ui| {
-                        let lbl = format!("Check đã chọn ({selected_count})");
-                        if theme::secondary_button(ui, &lbl).clicked() {
-                            self.spawn_check_proxies(ctx, visible_selected_ids);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let adding = self.adding_proxies;
+                        ui.add_enabled_ui(!adding, |ui| {
+                            let lbl = if adding {
+                                "Đang thêm..."
+                            } else {
+                                "Thêm vào kho"
+                            };
+                            if theme::primary_button(ui, lbl).clicked() {
+                                let raw = self.proxies_ui.raw_input.trim().to_string();
+                                if raw.is_empty() {
+                                    self.push_toast(
+                                        theme::ToastKind::Warning,
+                                        "Vui lòng nhập ít nhất 1 dòng proxy.",
+                                    );
+                                } else {
+                                    self.spawn_add_proxies(ctx, raw);
+                                    self.proxies_ui.add_drawer_initialized = true;
+                                }
+                            }
+                        });
+                        if theme::ghost_button(ui, "Xóa ô nhập").clicked() {
+                            self.proxies_ui.raw_input.clear();
                         }
                     });
                 });
             });
-        });
+            ui.add_space(10.0);
+        }
+
+        // Compact 1-Row Filter & Bulk Check Toolbar
+        let mut filtered: Vec<ProxyPublic> = Vec::new();
+        Frame::NONE
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.proxies_ui.search)
+                            .desired_width(240.0)
+                            .hint_text("Tìm host, IP, quốc gia, múi giờ..."),
+                    );
+
+                    egui::ComboBox::from_id_salt("proxy_status_filter_combo")
+                        .selected_text(match self.proxies_ui.status_filter {
+                            ProxyStatusFilter::All => "Tất cả trạng thái",
+                            ProxyStatusFilter::Live => "Sống (Live)",
+                            ProxyStatusFilter::Dead => "Lỗi (Dead)",
+                            ProxyStatusFilter::Unchecked => "Chưa kiểm tra",
+                        })
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.proxies_ui.status_filter,
+                                ProxyStatusFilter::All,
+                                "Tất cả trạng thái",
+                            );
+                            ui.selectable_value(
+                                &mut self.proxies_ui.status_filter,
+                                ProxyStatusFilter::Live,
+                                "Sống (Live)",
+                            );
+                            ui.selectable_value(
+                                &mut self.proxies_ui.status_filter,
+                                ProxyStatusFilter::Dead,
+                                "Lỗi (Dead)",
+                            );
+                            ui.selectable_value(
+                                &mut self.proxies_ui.status_filter,
+                                ProxyStatusFilter::Unchecked,
+                                "Chưa kiểm tra",
+                            );
+                        });
+
+                    filtered = filter_proxies(
+                        &self.proxies,
+                        &self.proxies_ui.search,
+                        self.proxies_ui.status_filter,
+                    );
+                    let visible_selected_ids =
+                        visible_selected_proxy_ids(&filtered, &self.proxies_ui.selected_ids);
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let checking = self.checking_proxies;
+                        let selected_count = visible_selected_ids.len();
+
+                        ui.add_enabled_ui(!checking && selected_count > 0, |ui| {
+                            let lbl = format!("Kiểm tra đã chọn ({selected_count})");
+                            if theme::secondary_button(ui, &lbl).clicked() {
+                                self.spawn_check_proxies(ctx, visible_selected_ids);
+                            }
+                        });
+                    });
+                });
+            });
 
         ui.add_space(10.0);
 
-        // Proxies Table Card
-        theme::card(ui, |ui| {
+        // Full-Width Proportional Proxies Table Card
+        theme::table_card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
             if filtered.is_empty() {
-                ui.add_space(24.0);
+                ui.add_space(32.0);
                 ui.vertical_centered(|ui| {
                     let msg = if self.proxies.is_empty() {
                         "Chưa có proxy nào trong kho. Dán danh sách proxy ở khung phía trên để thêm."
@@ -183,7 +194,7 @@ impl CamoufoxApp {
                     };
                     ui.label(theme::muted_text(msg, 13.0));
                 });
-                ui.add_space(24.0);
+                ui.add_space(32.0);
                 return;
             }
 
@@ -192,150 +203,244 @@ impl CamoufoxApp {
                     .iter()
                     .all(|px| self.proxies_ui.selected_ids.contains(&px.id));
 
-            egui::ScrollArea::both()
-                .id_salt("proxies_table_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    egui::Grid::new("proxies_table_grid")
-                        .num_columns(7)
-                        .striped(true)
-                        .spacing([6.0, 6.0])
-                        .min_col_width(20.0)
-                        .show(ui, |ui| {
-                            // Header (compact 7 columns so Check + Xóa fit cleanly at 1000-1070px)
-                            let mut sel_all = all_selected;
-                            if ui.checkbox(&mut sel_all, "").changed() {
-                                if sel_all {
-                                    for px in &filtered {
-                                        self.proxies_ui.selected_ids.insert(px.id.clone());
-                                    }
-                                } else {
-                                    for px in &filtered {
-                                        self.proxies_ui.selected_ids.remove(&px.id);
-                                    }
-                                }
-                            }
-                            ui.label(theme::bold_text("Proxy (Host:Port)", 11.5, TEXT_SECONDARY));
-                            ui.label(theme::bold_text("Trạng thái", 11.5, TEXT_SECONDARY));
-                            ui.label(theme::bold_text("Exit IP", 11.5, TEXT_SECONDARY));
-                            ui.label(theme::bold_text("Vị trí / Múi giờ", 11.5, TEXT_SECONDARY));
-                            ui.label(theme::bold_text("Độ trễ", 11.5, TEXT_SECONDARY));
-                            ui.label(theme::bold_text("Thao tác", 11.5, TEXT_SECONDARY));
-                            ui.end_row();
+            let avail_w = ui.available_width().floor();
+            let table_w = avail_w.max(720.0);
+            let cols = compute_proxy_table_columns(table_w);
+            let col_widths = [
+                cols.chk,
+                cols.endpoint,
+                cols.status,
+                cols.exit_ip,
+                cols.location,
+                cols.latency,
+                cols.actions,
+            ];
+            let header_h = 34.0;
+            let row_h = 60.0;
 
+            let render_proxy_table = |ui: &mut egui::Ui, app: &mut CamoufoxApp| {
+                ui.set_min_width(table_w);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                // Sticky Header Row (exact full-width rect -> zero column collapse)
+                let (hdr_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(table_w, header_h), egui::Sense::empty());
+                ui.painter().rect_filled(
+                    hdr_rect,
+                    CornerRadius {
+                        nw: 10,
+                        ne: 10,
+                        sw: 0,
+                        se: 0,
+                    },
+                    BG_INPUT,
+                );
+                ui.painter().line_segment(
+                    [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+                    Stroke::new(1.0_f32, ROW_DIVIDER),
+                );
+
+                let hdr_cols = theme::slice_row_columns(hdr_rect, col_widths);
+                theme::table_cell_mid_left(ui, hdr_cols[0], 12.0, |ui| {
+                    let mut sel_all = all_selected;
+                    if ui.checkbox(&mut sel_all, "").changed() {
+                        if sel_all {
                             for px in &filtered {
-                                let px_id = px.id.clone();
-                                let full_endpoint =
-                                    format!("{}://{}:{}", px.protocol.as_str(), px.host, px.port);
+                                app.proxies_ui.selected_ids.insert(px.id.clone());
+                            }
+                        } else {
+                            for px in &filtered {
+                                app.proxies_ui.selected_ids.remove(&px.id);
+                            }
+                        }
+                    }
+                });
+                theme::table_cell_mid_left(ui, hdr_cols[1], 8.0, |ui| {
+                    ui.label(theme::bold_text("PROXY (HOST:PORT)", 10.5, TEXT_MUTED));
+                });
+                theme::table_cell_mid_left(ui, hdr_cols[2], 8.0, |ui| {
+                    ui.label(theme::bold_text("TRẠNG THÁI", 10.5, TEXT_MUTED));
+                });
+                theme::table_cell_mid_left(ui, hdr_cols[3], 8.0, |ui| {
+                    ui.label(theme::bold_text("EXIT IP", 10.5, TEXT_MUTED));
+                });
+                theme::table_cell_mid_left(ui, hdr_cols[4], 8.0, |ui| {
+                    ui.label(theme::bold_text("VỊ TRÍ / MÚI GIỜ", 10.5, TEXT_MUTED));
+                });
+                theme::table_cell_mid_left(ui, hdr_cols[5], 8.0, |ui| {
+                    ui.label(theme::bold_text("ĐỘ TRỄ", 10.5, TEXT_MUTED));
+                });
+                theme::table_cell_mid_right(ui, hdr_cols[6], 16.0, |ui| {
+                    ui.label(theme::bold_text("THAO TÁC", 10.5, TEXT_MUTED));
+                });
 
-                                // 1. Checkbox
-                                let mut checked = self.proxies_ui.selected_ids.contains(&px_id);
+                // Scrollable Body Rows
+                egui::ScrollArea::vertical()
+                    .id_salt("proxies_table_vscroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(table_w);
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                        for (idx, px) in filtered.iter().enumerate() {
+                            let px_id = px.id.clone();
+                            let full_endpoint =
+                                format!("{}://{}:{}", px.protocol.as_str(), px.host, px.port);
+
+                            let (row_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(table_w, row_h),
+                                egui::Sense::empty(),
+                            );
+                            let hovered = ui.rect_contains_pointer(row_rect);
+                            let row_bg = if hovered {
+                                BG_CARD_HOVER
+                            } else if idx % 2 == 1 {
+                                BG_ROW_ALT
+                            } else {
+                                BG_CARD
+                            };
+                            ui.painter()
+                                .rect_filled(row_rect, CornerRadius::ZERO, row_bg);
+                            ui.painter().line_segment(
+                                [row_rect.left_bottom(), row_rect.right_bottom()],
+                                Stroke::new(1.0_f32, ROW_DIVIDER),
+                            );
+
+                            let row_cols = theme::slice_row_columns(row_rect, col_widths);
+
+                            // 1. Checkbox
+                            theme::table_cell_mid_left(ui, row_cols[0], 12.0, |ui| {
+                                let mut checked = app.proxies_ui.selected_ids.contains(&px_id);
                                 if ui.checkbox(&mut checked, "").changed() {
                                     if checked {
-                                        self.proxies_ui.selected_ids.insert(px_id.clone());
+                                        app.proxies_ui.selected_ids.insert(px_id.clone());
                                     } else {
-                                        self.proxies_ui.selected_ids.remove(&px_id);
+                                        app.proxies_ui.selected_ids.remove(&px_id);
                                     }
                                 }
+                            });
 
-                                // 2. Protocol + Auth + host:port stacked cleanly
-                                ui.vertical(|ui| {
-                                    ui.set_min_width(140.0);
-                                    ui.set_max_width(195.0);
-                                    let host_port = format!("{}:{}", px.host, px.port);
-                                    let short_hp: String = host_port.chars().take(24).collect();
-                                    let disp_hp = if host_port.chars().count() > 24 {
-                                        format!("{short_hp}…")
-                                    } else {
-                                        short_hp
-                                    };
-                                    ui.label(theme::mono_text(disp_hp, 11.5, TEXT_PRIMARY))
-                                        .on_hover_text(&full_endpoint);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
+                            // 2. Endpoint + Protocol / Auth badges
+                            theme::table_cell_stacked(ui, row_cols[1], 8.0, 7.0, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                let host_port = format!("{}:{}", px.host, px.port);
+                                ui.add(
+                                    egui::Label::new(theme::mono_text(
+                                        &host_port,
+                                        12.0,
+                                        TEXT_PRIMARY,
+                                    ))
+                                    .truncate(),
+                                )
+                                .on_hover_text(&full_endpoint);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    theme::pill_badge(
+                                        ui,
+                                        &px.protocol.as_str().to_uppercase(),
+                                        ACCENT_CYAN,
+                                        BG_CYAN_SOFT,
+                                    );
+                                    if px.has_auth {
                                         theme::pill_badge(
                                             ui,
-                                            &px.protocol.as_str().to_uppercase(),
-                                            ACCENT_CYAN,
-                                            BG_CYAN_SOFT,
+                                            "Auth",
+                                            ACCENT_INDIGO,
+                                            BG_INDIGO_SOFT,
                                         );
-                                        if px.has_auth {
-                                            theme::pill_badge(
-                                                ui,
-                                                "Auth",
-                                                ACCENT_INDIGO,
-                                                BG_INDIGO_SOFT,
-                                            );
-                                        } else {
-                                            theme::pill_badge(
-                                                ui,
-                                                "No Auth",
-                                                TEXT_SECONDARY,
-                                                BG_SLATE_SOFT,
-                                            );
-                                        }
-                                    });
-                                });
-
-                                // 3. Status badge
-                                ui.horizontal(|ui| match px.status {
-                                    ProxyStatus::Live => {
-                                        theme::dot_pill_badge(
-                                            ui,
-                                            "Live",
-                                            ACCENT_EMERALD,
-                                            ACCENT_EMERALD,
-                                            BG_EMERALD_SOFT,
+                                    } else {
+                                        ui.label(
+                                            RichText::new("No Auth").size(10.5).color(TEXT_MUTED),
                                         );
                                     }
-                                    ProxyStatus::Dead => {
-                                        theme::dot_pill_badge(
-                                            ui,
-                                            "Dead",
-                                            ACCENT_ROSE,
-                                            ACCENT_ROSE,
-                                            BG_ROSE_SOFT,
-                                        );
-                                    }
-                                    ProxyStatus::Unchecked => {
-                                        theme::dot_pill_badge(
-                                            ui,
-                                            "Unchecked",
-                                            ACCENT_AMBER,
-                                            ACCENT_AMBER,
-                                            BG_AMBER_SOFT,
+                                    if !px.name.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&px.name)
+                                                    .size(10.5)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .truncate(),
                                         );
                                     }
                                 });
+                            });
 
-                                // 4. Exit IP
-                                ui.label(theme::mono_text(
-                                    px.exit_ip.as_deref().unwrap_or("—"),
-                                    11.5,
-                                    TEXT_PRIMARY,
-                                ));
+                            // 3. Status
+                            theme::table_cell_mid_left(ui, row_cols[2], 8.0, |ui| match px.status {
+                                ProxyStatus::Live => {
+                                    theme::dot_pill_badge(
+                                        ui,
+                                        "Live",
+                                        ACCENT_EMERALD,
+                                        ACCENT_EMERALD,
+                                        BG_EMERALD_SOFT,
+                                    );
+                                }
+                                ProxyStatus::Dead => {
+                                    theme::dot_pill_badge(
+                                        ui,
+                                        "Dead",
+                                        ACCENT_ROSE,
+                                        ACCENT_ROSE,
+                                        BG_ROSE_SOFT,
+                                    );
+                                }
+                                ProxyStatus::Unchecked => {
+                                    theme::dot_pill_badge(
+                                        ui,
+                                        "Unchecked",
+                                        ACCENT_AMBER,
+                                        ACCENT_AMBER,
+                                        BG_AMBER_SOFT,
+                                    );
+                                }
+                            });
 
-                                // 5. Country/City + Timezone stacked
-                                ui.vertical(|ui| {
-                                    ui.set_max_width(145.0);
-                                    let loc = match (
-                                        px.country.as_deref().filter(|s| !s.is_empty()),
-                                        px.city.as_deref().filter(|s| !s.is_empty()),
-                                    ) {
-                                        (Some(c), Some(city)) => format!("{c} · {city}"),
-                                        (Some(c), None) => c.to_string(),
-                                        (None, Some(city)) => city.to_string(),
-                                        (None, None) => "—".to_string(),
-                                    };
-                                    ui.label(theme::muted_text(loc, 11.5));
-                                    if let Some(tz) =
-                                        px.timezone.as_deref().filter(|s| !s.is_empty())
-                                    {
-                                        ui.label(theme::mono_text(tz, 10.5, TEXT_MUTED));
-                                    }
+                            // 4. Exit IP
+                            theme::table_cell_mid_left(ui, row_cols[3], 8.0, |ui| {
+                                ui.add(
+                                    egui::Label::new(theme::mono_text(
+                                        px.exit_ip.as_deref().unwrap_or("—"),
+                                        11.8,
+                                        TEXT_PRIMARY,
+                                    ))
+                                    .truncate(),
+                                );
+                            });
+
+                            // 5. Location & Timezone
+                            let tz_opt = px.timezone.as_deref().filter(|s| !s.is_empty());
+                            let loc = match (
+                                px.country.as_deref().filter(|s| !s.is_empty()),
+                                px.city.as_deref().filter(|s| !s.is_empty()),
+                            ) {
+                                (Some(c), Some(city)) => format!("{c} · {city}"),
+                                (Some(c), None) => c.to_string(),
+                                (None, Some(city)) => city.to_string(),
+                                (None, None) => "—".to_string(),
+                            };
+                            if let Some(tz) = tz_opt {
+                                theme::table_cell_stacked(ui, row_cols[4], 8.0, 10.0, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.add(
+                                        egui::Label::new(theme::muted_text(&loc, 11.8)).truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(theme::mono_text(tz, 10.5, TEXT_MUTED))
+                                            .truncate(),
+                                    );
                                 });
+                            } else {
+                                theme::table_cell_mid_left(ui, row_cols[4], 8.0, |ui| {
+                                    ui.add(
+                                        egui::Label::new(theme::muted_text(&loc, 11.8)).truncate(),
+                                    );
+                                });
+                            }
 
-                                // 6. Latency
+                            // 6. Latency
+                            theme::table_cell_mid_left(ui, row_cols[5], 8.0, |ui| {
                                 let latency_txt = px
                                     .latency_ms
                                     .map(|ms| format!("{ms} ms"))
@@ -347,36 +452,50 @@ impl CamoufoxApp {
                                     None => TEXT_MUTED,
                                 };
                                 ui.label(theme::mono_text(latency_txt, 11.5, lat_color));
+                            });
 
-                                // 7. Actions
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.add_enabled_ui(!self.checking_proxies, |ui| {
-                                        if theme::compact_button(
-                                            ui,
-                                            "Check",
-                                            BG_CYAN_SOFT,
-                                            ACCENT_CYAN,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.spawn_check_proxies(ctx, vec![px_id.clone()]);
-                                        }
+                            // 7. Actions (right-aligned flush inside rightmost column)
+                            theme::table_cell_mid_right(ui, row_cols[6], 16.0, |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if theme::row_ghost_button(
+                                    ui,
+                                    "Xóa",
+                                    Color32::from_rgb(235, 110, 130),
+                                )
+                                .clicked()
+                                {
+                                    app.proxies_ui.delete_confirm = Some(ProxyDeleteConfirm {
+                                        id: px_id.clone(),
+                                        label: full_endpoint.clone(),
                                     });
-                                    if theme::compact_button(ui, "Xóa", BG_ROSE_SOFT, ACCENT_ROSE)
-                                        .clicked()
+                                }
+                                ui.add_enabled_ui(!app.checking_proxies, |ui| {
+                                    if theme::compact_button(
+                                        ui,
+                                        "Check",
+                                        BG_CYAN_SOFT,
+                                        ACCENT_CYAN,
+                                    )
+                                    .clicked()
                                     {
-                                        self.proxies_ui.delete_confirm = Some(ProxyDeleteConfirm {
-                                            id: px_id.clone(),
-                                            label: full_endpoint,
-                                        });
+                                        app.spawn_check_proxies(ctx, vec![px_id.clone()]);
                                     }
                                 });
+                            });
+                        }
+                    });
+            };
 
-                                ui.end_row();
-                            }
-                        });
-                });
+            if avail_w < 720.0 {
+                egui::ScrollArea::horizontal()
+                    .id_salt("proxies_table_hscroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        render_proxy_table(ui, self);
+                    });
+            } else {
+                render_proxy_table(ui, self);
+            }
         });
 
         self.render_proxy_delete_confirm_modal(ctx);
@@ -458,7 +577,7 @@ impl CamoufoxApp {
         });
     }
 
-    fn spawn_check_proxies(&mut self, ctx: &egui::Context, ids: Vec<String>) {
+    pub(crate) fn spawn_check_proxies(&mut self, ctx: &egui::Context, ids: Vec<String>) {
         self.checking_proxies = true;
         let state = Arc::clone(&self.state);
         let tx = self.tx.clone();
@@ -592,6 +711,37 @@ fn visible_selected_proxy_ids(
         .collect()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ProxyTableCols {
+    chk: f32,
+    endpoint: f32,
+    status: f32,
+    exit_ip: f32,
+    location: f32,
+    latency: f32,
+    actions: f32,
+}
+
+fn compute_proxy_table_columns(table_w: f32) -> ProxyTableCols {
+    let chk = 38.0;
+    let status = 104.0;
+    let latency = 74.0;
+    let actions = 114.0;
+    let flex = (table_w - chk - status - latency - actions).max(390.0);
+    let endpoint = (flex * 0.39).floor();
+    let exit_ip = (flex * 0.25).floor();
+    let location = (flex - endpoint - exit_ip).max(120.0);
+    ProxyTableCols {
+        chk,
+        endpoint,
+        status,
+        exit_ip,
+        location,
+        latency,
+        actions,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,5 +822,20 @@ mod tests {
         let filtered = filter_proxies(&proxies, "", ProxyStatusFilter::Live);
         let visible = visible_selected_proxy_ids(&filtered, &selected);
         assert_eq!(visible, vec!["px-live".to_string()]);
+    }
+
+    #[test]
+    fn compute_proxy_table_columns_fills_full_width() {
+        for width in [720.0_f32, 1080.0, 1440.0, 1920.0] {
+            let cols = compute_proxy_table_columns(width);
+            let sum = cols.chk
+                + cols.endpoint
+                + cols.status
+                + cols.exit_ip
+                + cols.location
+                + cols.latency
+                + cols.actions;
+            assert!((sum - width).abs() <= 1.0, "sum {sum} != width {width}");
+        }
     }
 }

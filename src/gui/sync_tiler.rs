@@ -12,13 +12,22 @@ use crate::window_tiler;
 
 use super::theme::{
     self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIGO, ACCENT_ORANGE, ACCENT_ROSE,
-    BG_AMBER_SOFT, BG_CYAN_SOFT, BG_EMERALD_SOFT, BG_INDIGO_SOFT, BG_INPUT, BG_ORANGE_SOFT,
-    BG_ROSE_SOFT, BG_SLATE_SOFT, STROKE_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_AMBER_SOFT, BG_CYAN_SOFT, BG_EMERALD_SOFT, BG_INDIGO_SOFT, BG_ORANGE_SOFT, BG_ROSE_SOFT,
+    STROKE_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use super::{CamoufoxApp, GuiEvent};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncSubTab {
+    #[default]
+    Grid,
+    Sync,
+}
+
 #[derive(Debug)]
 pub struct SyncTilerViewState {
+    pub active_tab: SyncSubTab,
+
     // Window Tiler controls
     pub selected_monitor_id: String, // "" = primary/default
     pub cols: u32,                   // 0 = Auto
@@ -35,6 +44,7 @@ pub struct SyncTilerViewState {
     pub click_jitter_px: i32,
     pub broadcast_url: String,
     pub show_debug_launcher: bool,
+    pub show_jitter: bool,
     pub initialized_from_settings: bool,
     pub grid_dims_dirty: bool,
     pub grid_gap_dirty: bool,
@@ -62,6 +72,7 @@ impl SyncTilerViewState {
 impl Default for SyncTilerViewState {
     fn default() -> Self {
         Self {
+            active_tab: SyncSubTab::Grid,
             selected_monitor_id: String::new(),
             cols: 0,
             rows: 0,
@@ -75,6 +86,7 @@ impl Default for SyncTilerViewState {
             click_jitter_px: 3,
             broadcast_url: "https://browserscan.net".to_string(),
             show_debug_launcher: false,
+            show_jitter: false,
             initialized_from_settings: false,
             grid_dims_dirty: false,
             grid_gap_dirty: false,
@@ -89,21 +101,57 @@ impl CamoufoxApp {
             self.sync_ui.apply_settings_defaults(&self.settings);
         }
 
-        let wide = ui.available_width() >= 920.0;
+        // Clean GPM-style 2-tab switcher (eliminates 100% of crowding & 2-col overlap!)
+        ui.horizontal(|ui| {
+            theme::segmented_track(ui, |ui| {
+                if theme::segmented_button(
+                    ui,
+                    "Xếp cửa sổ (Grid)",
+                    self.sync_ui.active_tab == SyncSubTab::Grid,
+                )
+                .clicked()
+                {
+                    self.sync_ui.active_tab = SyncSubTab::Grid;
+                }
+                let sync_lbl = if self.sync_status.active {
+                    format!(
+                        "Đồng bộ thao tác ({} máy)",
+                        self.sync_status.connected_slaves.len() + 1
+                    )
+                } else {
+                    "Đồng bộ thao tác (Sync)".to_string()
+                };
+                if theme::segmented_button(
+                    ui,
+                    &sync_lbl,
+                    self.sync_ui.active_tab == SyncSubTab::Sync,
+                )
+                .clicked()
+                {
+                    self.sync_ui.active_tab = SyncSubTab::Sync;
+                }
+            });
+
+            if self.sync_status.active {
+                ui.add_space(8.0);
+                theme::dot_pill_badge(
+                    ui,
+                    "Đang đồng bộ",
+                    ACCENT_EMERALD,
+                    ACCENT_EMERALD,
+                    BG_EMERALD_SOFT,
+                );
+            }
+        });
+
+        ui.add_space(12.0);
+
         egui::ScrollArea::vertical()
             .id_salt("sync_tiler_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if wide {
-                    ui.columns(2, |cols| {
-                        self.render_tiler_card(ctx, &mut cols[0]);
-                        self.render_synchronizer_card(ctx, &mut cols[1]);
-                    });
-                } else {
-                    self.render_tiler_card(ctx, ui);
-                    ui.add_space(12.0);
-                    self.render_synchronizer_card(ctx, ui);
-                }
+            .show(ui, |ui| match self.sync_ui.active_tab {
+                SyncSubTab::Grid => self.render_tiler_card(ctx, ui),
+                SyncSubTab::Sync => self.render_synchronizer_card(ctx, ui),
             });
     }
 
@@ -117,53 +165,39 @@ impl CamoufoxApp {
         let monitors_opt = self.monitors.clone();
 
         theme::card(ui, |ui| {
+            // Header row: screen info + refresh monitors
             ui.horizontal(|ui| {
                 ui.label(theme::bold_text(
-                    "Tự sắp xếp cửa sổ (Window Tiler)",
+                    "Sắp xếp cửa sổ tự động",
                     15.0,
                     TEXT_PRIMARY,
                 ));
+                ui.add_space(8.0);
+                let (os_de, supported) = match &monitors_opt {
+                    Some(m) => (m.desktop_env.clone(), m.tiling_supported),
+                    None => (self.host_de.clone(), true),
+                };
+                if supported {
+                    theme::dot_pill_badge(
+                        ui,
+                        &format!("{os_de} · Sẵn sàng"),
+                        ACCENT_EMERALD,
+                        ACCENT_EMERALD,
+                        BG_EMERALD_SOFT,
+                    );
+                } else {
+                    theme::dot_pill_badge(
+                        ui,
+                        &format!("{os_de} · Hạn chế"),
+                        ACCENT_AMBER,
+                        ACCENT_AMBER,
+                        BG_AMBER_SOFT,
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::secondary_button(ui, "Quét màn hình").clicked() {
                         self.spawn_refresh_monitors(ctx);
                     }
-                });
-            });
-            ui.label(theme::muted_text(
-                "Chia lưới tự động (Hyprland / KDE / Sway / X11 / Win32).",
-                12.0,
-            ));
-
-            ui.add_space(10.0);
-
-            // Detected OS & DE strip
-            theme::subpanel_frame().show(ui, |ui| {
-                let (os_de, supported) = match &monitors_opt {
-                    Some(m) => (format!("{} · {}", m.os, m.desktop_env), m.tiling_supported),
-                    None => (format!("{} · {}", std::env::consts::OS, self.host_de), true),
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(theme::muted_text("Hệ điều hành / DE:", 11.5));
-                    ui.label(theme::mono_text(os_de, 12.0, TEXT_PRIMARY));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if supported {
-                            theme::dot_pill_badge(
-                                ui,
-                                "Hỗ trợ xếp lưới",
-                                ACCENT_EMERALD,
-                                ACCENT_EMERALD,
-                                BG_EMERALD_SOFT,
-                            );
-                        } else {
-                            theme::dot_pill_badge(
-                                ui,
-                                "Hạn chế DE",
-                                ACCENT_AMBER,
-                                ACCENT_AMBER,
-                                BG_AMBER_SOFT,
-                            );
-                        }
-                    });
                 });
             });
 
@@ -172,7 +206,7 @@ impl CamoufoxApp {
                     ui.add_space(8.0);
                     let warn_text = mon.warning.clone().unwrap_or_else(|| {
                         format!(
-                            "Môi trường {} không hỗ trợ di chuyển cửa sổ lập trình từ ngoài (vd GNOME Wayland).",
+                            "Môi trường {} không hỗ trợ di chuyển cửa sổ từ ngoài.",
                             mon.desktop_env
                         )
                     });
@@ -180,14 +214,64 @@ impl CamoufoxApp {
                 }
             }
 
-            ui.add_space(10.0);
+            ui.add_space(14.0);
 
-            // Monitor selector
-            ui.label(theme::bold_text(
-                "Màn hình đích (Monitor)",
-                12.5,
-                TEXT_PRIMARY,
-            ));
+            // Step 1: Big friendly GPM Grid Preset Buttons
+            ui.label(theme::bold_text("Chọn bố cục lưới", 13.0, TEXT_PRIMARY));
+            ui.add_space(6.0);
+            let presets: &[(&str, &str, u32, u32)] = &[
+                ("Tự động", "Chia đều theo số cửa sổ", 0, 0),
+                ("2 × 2", "4 cửa sổ", 2, 2),
+                ("3 × 2", "6 cửa sổ", 3, 2),
+                ("4 × 2", "8 cửa sổ", 4, 2),
+            ];
+            let preset_gap = 10.0;
+            let avail_w = ui.available_width();
+            let btn_w = ((avail_w - preset_gap * 3.0) / 4.0).clamp(110.0, 240.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(preset_gap, 8.0);
+                for &(title, sub, c, r) in presets {
+                    let active = self.sync_ui.cols == c && self.sync_ui.rows == r;
+                    let fill = if active {
+                        BG_INDIGO_SOFT
+                    } else {
+                        theme::BG_CARD_HOVER
+                    };
+                    let stroke = if active {
+                        Stroke::new(1.5_f32, ACCENT_INDIGO)
+                    } else {
+                        Stroke::new(1.0_f32, STROKE_SUBTLE)
+                    };
+                    let resp = Frame::NONE
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width((btn_w - 24.0).max(80.0));
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(theme::bold_text(
+                                    title,
+                                    14.0,
+                                    if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                                ));
+                                ui.label(RichText::new(sub).size(11.0).color(TEXT_MUTED));
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        self.sync_ui.cols = c;
+                        self.sync_ui.rows = r;
+                        self.sync_ui.grid_dims_dirty = true;
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // Screen + Custom Cols / Rows / Gap cleanly in 2 balanced responsive columns
             let monitors = monitors_opt
                 .as_ref()
                 .map(|m| m.monitors.clone())
@@ -201,111 +285,77 @@ impl CamoufoxApp {
                     .map(|m| format!("{} ({}×{})", m.name, m.width, m.height))
                     .unwrap_or_else(|| self.sync_ui.selected_monitor_id.clone())
             };
-            egui::ComboBox::from_id_salt("tiler_monitor_combo")
-                .selected_text(current_mon_label)
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.sync_ui.selected_monitor_id,
-                        String::new(),
-                        "Màn hình chính (Mặc định)",
-                    );
-                    for m in &monitors {
-                        let primary_tag = if m.is_primary { " [Chính]" } else { "" };
-                        ui.selectable_value(
-                            &mut self.sync_ui.selected_monitor_id,
-                            m.id.clone(),
-                            format!("{} ({}×{}){}", m.name, m.width, m.height, primary_tag),
-                        );
-                    }
-                });
 
-            ui.add_space(10.0);
+            theme::responsive_two_col(
+                ui,
+                16.0,
+                680.0,
+                0.5,
+                |ui| {
+                    ui.label(theme::bold_text("Màn hình hiển thị", 12.5, TEXT_SECONDARY));
+                    ui.add_space(4.0);
+                    egui::ComboBox::from_id_salt("tiler_monitor_combo")
+                        .selected_text(&current_mon_label)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.sync_ui.selected_monitor_id,
+                                String::new(),
+                                "Màn hình chính (Mặc định)",
+                            );
+                            for m in &monitors {
+                                let primary_tag = if m.is_primary { " [Chính]" } else { "" };
+                                ui.selectable_value(
+                                    &mut self.sync_ui.selected_monitor_id,
+                                    m.id.clone(),
+                                    format!("{} ({}×{}){}", m.name, m.width, m.height, primary_tag),
+                                );
+                            }
+                        });
+                },
+                |ui| {
+                    ui.label(theme::bold_text("Tùy chỉnh lưới", 12.5, TEXT_SECONDARY));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::muted_text("Cột:", 12.0));
+                        if ui
+                            .add(egui::DragValue::new(&mut self.sync_ui.cols).range(0..=12))
+                            .changed()
+                        {
+                            self.sync_ui.grid_dims_dirty = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(theme::muted_text("Hàng:", 12.0));
+                        if ui
+                            .add(egui::DragValue::new(&mut self.sync_ui.rows).range(0..=12))
+                            .changed()
+                        {
+                            self.sync_ui.grid_dims_dirty = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(theme::muted_text("Khoảng cách:", 12.0));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.sync_ui.gap)
+                                    .range(0..=64)
+                                    .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            self.sync_ui.grid_gap_dirty = true;
+                        }
+                    });
+                },
+            );
 
-            // Preset grid buttons
-            ui.label(theme::bold_text(
-                "Bố cục nhanh (Preset Grid)",
-                12.5,
-                TEXT_PRIMARY,
-            ));
-            ui.horizontal(|ui| {
-                let is_auto = self.sync_ui.cols == 0 && self.sync_ui.rows == 0;
-                if theme::segmented_button(ui, "Auto", is_auto).clicked() {
-                    self.sync_ui.cols = 0;
-                    self.sync_ui.rows = 0;
-                    self.sync_ui.grid_dims_dirty = true;
-                }
-                if theme::segmented_button(
-                    ui,
-                    "2×2",
-                    self.sync_ui.cols == 2 && self.sync_ui.rows == 2,
-                )
-                .clicked()
-                {
-                    self.sync_ui.cols = 2;
-                    self.sync_ui.rows = 2;
-                    self.sync_ui.grid_dims_dirty = true;
-                }
-                if theme::segmented_button(
-                    ui,
-                    "3×2",
-                    self.sync_ui.cols == 3 && self.sync_ui.rows == 2,
-                )
-                .clicked()
-                {
-                    self.sync_ui.cols = 3;
-                    self.sync_ui.rows = 2;
-                    self.sync_ui.grid_dims_dirty = true;
-                }
-                if theme::segmented_button(
-                    ui,
-                    "4×2",
-                    self.sync_ui.cols == 4 && self.sync_ui.rows == 2,
-                )
-                .clicked()
-                {
-                    self.sync_ui.cols = 4;
-                    self.sync_ui.rows = 2;
-                    self.sync_ui.grid_dims_dirty = true;
-                }
-            });
+            ui.add_space(14.0);
+            theme::section_divider(ui);
 
-            ui.add_space(8.0);
-
-            // Cols / Rows / Gap drag values
-            ui.horizontal_wrapped(|ui| {
-                ui.label(theme::muted_text("Cột (0=Auto):", 12.0));
-                if ui
-                    .add(egui::DragValue::new(&mut self.sync_ui.cols).range(0..=12))
-                    .changed()
-                {
-                    self.sync_ui.grid_dims_dirty = true;
-                }
-                ui.add_space(8.0);
-                ui.label(theme::muted_text("Hàng (0=Auto):", 12.0));
-                if ui
-                    .add(egui::DragValue::new(&mut self.sync_ui.rows).range(0..=12))
-                    .changed()
-                {
-                    self.sync_ui.grid_dims_dirty = true;
-                }
-                ui.add_space(8.0);
-                ui.label(theme::muted_text("Gap (px):", 12.0));
-                if ui
-                    .add(egui::DragValue::new(&mut self.sync_ui.gap).range(0..=64))
-                    .changed()
-                {
-                    self.sync_ui.grid_gap_dirty = true;
-                }
-            });
-
-            ui.add_space(10.0);
-
-            // Running profiles picker
+            // Running profiles checklist
             ui.horizontal(|ui| {
                 ui.label(theme::bold_text(
-                    format!("Profile đang chạy ({})", running_profiles.len()),
-                    12.5,
+                    format!("Hồ sơ đang mở ({})", running_profiles.len()),
+                    13.0,
                     TEXT_PRIMARY,
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -319,14 +369,19 @@ impl CamoufoxApp {
                     }
                 });
             });
+            ui.add_space(6.0);
 
-            theme::subpanel_frame().show(ui, |ui| {
+            theme::inset_row_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 if running_profiles.is_empty() {
-                    ui.label(theme::muted_text("Chưa có profile nào đang chạy.", 12.0));
+                    ui.label(theme::muted_text(
+                        "Chưa có hồ sơ nào đang mở. Hãy mở vài hồ sơ bên tab Hồ sơ rồi quay lại xếp lưới.",
+                        12.0,
+                    ));
                 } else {
                     egui::ScrollArea::vertical()
                         .id_salt("tiler_running_scroll")
-                        .max_height(180.0)
+                        .max_height(200.0)
                         .show(ui, |ui| {
                             for p in &running_profiles {
                                 let id = p.profile.id.clone();
@@ -342,23 +397,16 @@ impl CamoufoxApp {
                                     match p.profile.engine {
                                         EngineType::Camoucat => theme::pill_badge(
                                             ui,
-                                            "Camoucat",
+                                            "Firefox",
                                             ACCENT_ORANGE,
                                             BG_ORANGE_SOFT,
                                         ),
                                         EngineType::Chromium => theme::pill_badge(
                                             ui,
-                                            "Chromium",
+                                            "Chrome",
                                             ACCENT_CYAN,
                                             BG_CYAN_SOFT,
                                         ),
-                                    }
-                                    if let Some(pid) = p.pid {
-                                        ui.label(theme::mono_text(
-                                            format!("PID {pid}"),
-                                            11.0,
-                                            TEXT_MUTED,
-                                        ));
                                     }
                                 });
                             }
@@ -366,11 +414,11 @@ impl CamoufoxApp {
                 }
             });
 
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             let tiling_busy = self.tiling_busy;
             let can_tile = !tiling_busy && !running_profiles.is_empty();
             let tile_disabled_hint = if running_profiles.is_empty() {
-                "Chưa có profile nào đang chạy"
+                "Chưa có hồ sơ nào đang mở"
             } else {
                 "Đang sắp xếp cửa sổ..."
             };
@@ -379,16 +427,17 @@ impl CamoufoxApp {
                     can_tile,
                     egui::Button::new(theme::bold_text(
                         if tiling_busy {
-                            "Đang xếp lưới..."
+                            "Đang xếp cửa sổ..."
                         } else {
-                            "Xếp lưới ngay"
+                            "Xếp cửa sổ ngay"
                         },
-                        13.0,
+                        13.5,
                         egui::Color32::WHITE,
                     ))
                     .fill(ACCENT_INDIGO)
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(ui.available_width(), 34.0)),
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(190.0, 36.0)),
                 )
                 .on_disabled_hover_text(tile_disabled_hint)
                 .clicked()
@@ -401,7 +450,7 @@ impl CamoufoxApp {
                     .cloned()
                     .collect();
                 let req = ArrangeWindowsReq {
-                    profile_ids: ids, // empty arranges all running profiles
+                    profile_ids: ids,
                     cols: (self.sync_ui.cols > 0).then_some(self.sync_ui.cols),
                     rows: (self.sync_ui.rows > 0).then_some(self.sync_ui.rows),
                     gap: self.sync_ui.gap,
@@ -445,41 +494,8 @@ impl CamoufoxApp {
         let sync_active = self.sync_status.active;
 
         theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(theme::bold_text(
-                    "Đồng bộ thao tác (Action Synchronizer)",
-                    15.0,
-                    TEXT_PRIMARY,
-                ));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if sync_active {
-                        theme::dot_pill_badge(
-                            ui,
-                            "Đang đồng bộ",
-                            ACCENT_EMERALD,
-                            ACCENT_EMERALD,
-                            BG_EMERALD_SOFT,
-                        );
-                    } else {
-                        theme::dot_pill_badge(
-                            ui,
-                            "Idle",
-                            TEXT_MUTED,
-                            TEXT_SECONDARY,
-                            BG_SLATE_SOFT,
-                        );
-                    }
-                });
-            });
-            ui.label(theme::muted_text(
-                "Phản chiếu thao tác từ Master sang Slaves kèm Random Jitter.",
-                12.0,
-            ));
-
-            ui.add_space(10.0);
-
-            // Live Status Banner
-            let (banner_bg, banner_stroke, dot_col, title_txt, detail_txt) = if sync_active {
+            // Live Status Strip
+            let (banner_bg, dot_col, title_txt, detail_txt) = if sync_active {
                 let master_name = self
                     .sync_status
                     .master_id
@@ -491,10 +507,9 @@ impl CamoufoxApp {
                 (
                     BG_EMERALD_SOFT,
                     ACCENT_EMERALD,
-                    ACCENT_EMERALD,
-                    format!("Đang đồng bộ · Master: {master_name}"),
+                    format!("Đang đồng bộ · Cửa sổ chính: {master_name}"),
                     format!(
-                        "Slaves kết nối: {}/{} · Đã chuyển tiếp: {} sự kiện",
+                        "{}/{} cửa sổ phụ đang nhận lệnh · {} thao tác đã đồng bộ",
                         self.sync_status.connected_slaves.len(),
                         self.sync_status.slave_ids.len(),
                         self.sync_status.events_forwarded
@@ -502,19 +517,19 @@ impl CamoufoxApp {
                 )
             } else {
                 (
-                    BG_INPUT,
-                    STROKE_SUBTLE,
+                    theme::BG_CARD_HOVER,
                     TEXT_MUTED,
-                    "Synchronizer đang dừng (Idle)".to_string(),
-                    "Chọn 1 Master và ít nhất 1 Slave đang bật Debug Port để bắt đầu.".to_string(),
+                    "Chưa bật đồng bộ thao tác".to_string(),
+                    "Thao tác chuột & bàn phím trên cửa sổ chính sẽ tự động lặp lại trên các cửa sổ phụ."
+                        .to_string(),
                 )
             };
 
             Frame::NONE
                 .fill(banner_bg)
-                .stroke(Stroke::new(1.0_f32, banner_stroke))
+                .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 9))
+                .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -528,47 +543,46 @@ impl CamoufoxApp {
                 });
 
             if let Some(err) = &self.sync_status.last_error {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 theme::alert_banner(ui, err, ACCENT_ROSE, BG_ROSE_SOFT, ACCENT_ROSE);
             }
 
-            ui.add_space(8.0);
+            ui.add_space(14.0);
 
-            // Opt-in Debug Helper
-            theme::subpanel_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let toggle_lbl = if self.sync_ui.show_debug_launcher {
-                        "v Mở nhanh profile với Debug Port (Opt-in)"
+            // Bước 1: Master + 1-click Sync-mode launcher
+            ui.horizontal(|ui| {
+                ui.label(theme::bold_text(
+                    "Bước 1 — Chọn cửa sổ chính (Master)",
+                    13.0,
+                    TEXT_PRIMARY,
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_lbl = if self.sync_ui.show_debug_launcher {
+                        "Ẩn danh sách mở nhanh"
                     } else {
-                        "> Mở nhanh profile với Debug Port (Opt-in)"
+                        "Mở hồ sơ ở chế độ Đồng bộ"
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(theme::bold_text(toggle_lbl, 12.0, ACCENT_CYAN))
-                                .frame(false),
-                        )
-                        .clicked()
-                    {
+                    if theme::secondary_button(ui, btn_lbl).clicked() {
                         self.sync_ui.show_debug_launcher = !self.sync_ui.show_debug_launcher;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::pill_badge(
-                            ui,
-                            &format!("{} đang dừng", stopped_profiles.len()),
-                            ACCENT_INDIGO,
-                            BG_INDIGO_SOFT,
-                        );
-                    });
                 });
+            });
 
-                if self.sync_ui.show_debug_launcher {
-                    ui.add_space(6.0);
+            if self.sync_ui.show_debug_launcher {
+                ui.add_space(6.0);
+                theme::inset_row_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     if stopped_profiles.is_empty() {
-                        ui.label(theme::muted_text("Không có profile nào đang dừng.", 12.0));
+                        ui.label(theme::muted_text("Không có hồ sơ nào đang dừng.", 12.0));
                     } else {
+                        ui.label(theme::muted_text(
+                            "Chọn các hồ sơ cần mở kèm chế độ Đồng bộ:",
+                            11.5,
+                        ));
+                        ui.add_space(4.0);
                         egui::ScrollArea::vertical()
                             .id_salt("sync_stopped_scroll")
-                            .max_height(110.0)
+                            .max_height(120.0)
                             .show(ui, |ui| {
                                 for p in &stopped_profiles {
                                     let id = p.profile.id.clone();
@@ -577,7 +591,14 @@ impl CamoufoxApp {
                                     if ui
                                         .checkbox(
                                             &mut checked,
-                                            format!("{} ({})", p.profile.name, p.profile.engine),
+                                            format!(
+                                                "{} ({})",
+                                                p.profile.name,
+                                                match p.profile.engine {
+                                                    EngineType::Camoucat => "Firefox",
+                                                    EngineType::Chromium => "Chrome",
+                                                }
+                                            ),
                                         )
                                         .changed()
                                     {
@@ -602,11 +623,11 @@ impl CamoufoxApp {
                         let bulk_busy = self.bulk_busy;
                         ui.add_enabled_ui(!sel_ids.is_empty() && !bulk_busy, |ui| {
                             let lbl = if bulk_busy {
-                                "Đang mở các profile..."
+                                "Đang mở..."
                             } else {
-                                "Mở các profile đã chọn với Debug Port"
+                                "Mở các hồ sơ đã chọn"
                             };
-                            if theme::secondary_button(ui, lbl).clicked() {
+                            if theme::primary_button(ui, lbl).clicked() {
                                 self.spawn_bulk_profiles(
                                     ctx,
                                     BulkProfileReq {
@@ -622,29 +643,24 @@ impl CamoufoxApp {
                             }
                         });
                     }
-                }
-            });
+                });
+            }
 
-            ui.add_space(10.0);
-
-            // Master Dropdown
-            ui.label(theme::bold_text(
-                "Profile điều khiển chính (Master — đang bật Debug)",
-                12.5,
-                TEXT_PRIMARY,
-            ));
+            ui.add_space(6.0);
             let master_label = if self.sync_ui.master_id.is_empty() {
-                "-- Chưa có profile chạy với Debug Port --".to_string()
+                "Chưa có cửa sổ nào đang mở chế độ Đồng bộ".to_string()
             } else {
                 debug_profiles
                     .iter()
                     .find(|p| p.profile.id == self.sync_ui.master_id)
                     .map(|p| {
                         format!(
-                            "{} ({} · Debug :{})",
+                            "{} ({})",
                             p.profile.name,
-                            p.profile.engine,
-                            p.debug_port.unwrap_or(0)
+                            match p.profile.engine {
+                                EngineType::Camoucat => "Firefox",
+                                EngineType::Chromium => "Chrome",
+                            }
                         )
                     })
                     .unwrap_or_else(|| self.sync_ui.master_id.clone())
@@ -658,18 +674,20 @@ impl CamoufoxApp {
                             &mut self.sync_ui.master_id,
                             p.profile.id.clone(),
                             format!(
-                                "{} ({} · Debug :{})",
+                                "{} ({})",
                                 p.profile.name,
-                                p.profile.engine,
-                                p.debug_port.unwrap_or(0)
+                                match p.profile.engine {
+                                    EngineType::Camoucat => "Firefox",
+                                    EngineType::Chromium => "Chrome",
+                                }
                             ),
                         );
                     }
                 });
 
-            ui.add_space(8.0);
+            ui.add_space(14.0);
 
-            // Slaves Checklist
+            // Bước 2: Slaves Checklist
             let slave_candidates: Vec<&ProfileView> = debug_profiles
                 .iter()
                 .filter(|p| p.profile.id != self.sync_ui.master_id)
@@ -678,10 +696,10 @@ impl CamoufoxApp {
             ui.horizontal(|ui| {
                 ui.label(theme::bold_text(
                     format!(
-                        "Các profile nhận lệnh (Slaves — {})",
+                        "Bước 2 — Chọn cửa sổ phụ nhận lệnh ({})",
                         slave_candidates.len()
                     ),
-                    12.5,
+                    13.0,
                     TEXT_PRIMARY,
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -692,17 +710,19 @@ impl CamoufoxApp {
                     }
                 });
             });
+            ui.add_space(4.0);
 
-            theme::subpanel_frame().show(ui, |ui| {
+            theme::inset_row_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 if slave_candidates.is_empty() {
                     ui.label(theme::muted_text(
-                        "Cần thêm ít nhất 1 profile chạy với Debug Port khác làm Slave.",
+                        "Mở ít nhất 2 hồ sơ ở chế độ Đồng bộ để chọn cửa sổ chính và cửa sổ phụ.",
                         12.0,
                     ));
                 } else {
                     egui::ScrollArea::vertical()
                         .id_salt("sync_slaves_scroll")
-                        .max_height(110.0)
+                        .max_height(130.0)
                         .show(ui, |ui| {
                             for p in &slave_candidates {
                                 let id = p.profile.id.clone();
@@ -711,10 +731,12 @@ impl CamoufoxApp {
                                     .checkbox(
                                         &mut checked,
                                         format!(
-                                            "{} ({} · Debug :{})",
+                                            "{} ({})",
                                             p.profile.name,
-                                            p.profile.engine,
-                                            p.debug_port.unwrap_or(0)
+                                            match p.profile.engine {
+                                                EngineType::Camoucat => "Firefox",
+                                                EngineType::Chromium => "Chrome",
+                                            }
                                         ),
                                     )
                                     .changed()
@@ -732,55 +754,83 @@ impl CamoufoxApp {
 
             ui.add_space(10.0);
 
-            // Random Jitter Controls
-            theme::subpanel_frame().show(ui, |ui| {
-                ui.label(theme::bold_text(
-                    "Random Jitter (Chống đồng bộ máy móc)",
-                    12.0,
-                    TEXT_SECONDARY,
-                ));
+            // Collapsed Random Jitter toggle
+            let jitter_lbl = if self.sync_ui.show_jitter {
+                "v Độ trễ ngẫu nhiên (Chống phát hiện bot)"
+            } else {
+                "> Độ trễ ngẫu nhiên (Chống phát hiện bot)"
+            };
+            if theme::ghost_button(ui, jitter_lbl).clicked() {
+                self.sync_ui.show_jitter = !self.sync_ui.show_jitter;
+            }
+            if self.sync_ui.show_jitter {
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Min ms:").size(12.0).color(TEXT_SECONDARY));
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.sync_ui.jitter_min_ms)
-                                .range(0..=2000)
-                                .speed(5),
-                        )
-                        .changed()
-                    {
-                        self.sync_ui.jitter_dirty = true;
-                    }
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Max ms:").size(12.0).color(TEXT_SECONDARY));
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.sync_ui.jitter_max_ms)
-                                .range(0..=3000)
-                                .speed(5),
-                        )
-                        .changed()
-                    {
-                        self.sync_ui.jitter_dirty = true;
-                    }
-                    if self.sync_ui.jitter_max_ms < self.sync_ui.jitter_min_ms {
-                        self.sync_ui.jitter_max_ms = self.sync_ui.jitter_min_ms;
-                    }
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Click ±px:").size(12.0).color(TEXT_SECONDARY));
-                    if ui
-                        .add(egui::DragValue::new(&mut self.sync_ui.click_jitter_px).range(0..=20))
-                        .changed()
-                    {
-                        self.sync_ui.jitter_dirty = true;
-                    }
+                theme::inset_row_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Độ trễ tối thiểu:")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.sync_ui.jitter_min_ms)
+                                    .range(0..=2000)
+                                    .speed(5)
+                                    .suffix(" ms"),
+                            )
+                            .changed()
+                        {
+                            self.sync_ui.jitter_dirty = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Tối đa:").size(12.0).color(TEXT_SECONDARY));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.sync_ui.jitter_max_ms)
+                                    .range(0..=3000)
+                                    .speed(5)
+                                    .suffix(" ms"),
+                            )
+                            .changed()
+                        {
+                            self.sync_ui.jitter_dirty = true;
+                        }
+                        if self.sync_ui.jitter_max_ms < self.sync_ui.jitter_min_ms {
+                            self.sync_ui.jitter_max_ms = self.sync_ui.jitter_min_ms;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Lệch vị trí click:")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.sync_ui.click_jitter_px)
+                                    .range(0..=20)
+                                    .prefix("±")
+                                    .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            self.sync_ui.jitter_dirty = true;
+                        }
+                    });
                 });
-            });
+            }
 
-            ui.add_space(10.0);
+            ui.add_space(14.0);
 
-            // Start / Stop Sync Buttons
+            // Bước 3: Start / Stop + Quick URL Broadcast
+            ui.label(theme::bold_text(
+                "Bước 3 — Điều khiển đồng bộ",
+                13.0,
+                TEXT_PRIMARY,
+            ));
+            ui.add_space(6.0);
+
             let sync_busy = self.sync_busy;
             ui.horizontal(|ui| {
                 if !sync_active {
@@ -798,7 +848,7 @@ impl CamoufoxApp {
                         let lbl = if sync_busy {
                             "Đang khởi chạy..."
                         } else {
-                            "Bắt đầu Sync"
+                            "Bắt đầu đồng bộ"
                         };
                         if theme::emerald_button(ui, lbl).clicked() {
                             let req = SyncStartReq {
@@ -816,7 +866,7 @@ impl CamoufoxApp {
                         let lbl = if sync_busy {
                             "Đang dừng..."
                         } else {
-                            "Dừng Sync"
+                            "Dừng đồng bộ"
                         };
                         if theme::danger_button(ui, lbl).clicked() {
                             self.spawn_stop_sync(ctx);
@@ -825,21 +875,20 @@ impl CamoufoxApp {
                 }
             });
 
+            ui.add_space(12.0);
             theme::section_divider(ui);
 
             // Quick Broadcast Bar
-            ui.label(theme::bold_text(
-                "Điều hướng đồng loạt (Quick Broadcast)",
-                12.5,
-                TEXT_PRIMARY,
-            ));
+            ui.label(theme::bold_text("Mở URL đồng loạt", 12.5, TEXT_SECONDARY));
+            ui.add_space(4.0);
             let broadcast_busy = self.sync_broadcast_busy;
             let can_broadcast = sync_active && !broadcast_busy;
             let mut trigger_broadcast = false;
             ui.horizontal(|ui| {
+                let input_w = (ui.available_width() - 165.0).clamp(140.0, 520.0);
                 let url_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.sync_ui.broadcast_url)
-                        .desired_width((ui.available_width() - 150.0).max(160.0))
+                        .desired_width(input_w)
                         .hint_text("https://browserscan.net"),
                 );
                 if can_broadcast
@@ -876,13 +925,13 @@ impl CamoufoxApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(can_broadcast, |ui| {
-                    if theme::secondary_button(ui, "Reload").clicked() {
+                    if theme::secondary_button(ui, "Tải lại").clicked() {
                         self.spawn_sync_nav_action(ctx, "reload");
                     }
-                    if theme::secondary_button(ui, "Back").clicked() {
+                    if theme::secondary_button(ui, "Quay lại").clicked() {
                         self.spawn_sync_nav_action(ctx, "back");
                     }
-                    if theme::secondary_button(ui, "Forward").clicked() {
+                    if theme::secondary_button(ui, "Tiến tới").clicked() {
                         self.spawn_sync_nav_action(ctx, "forward");
                     }
                 });

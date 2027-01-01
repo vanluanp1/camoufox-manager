@@ -41,8 +41,17 @@ impl LogLevelFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSubTab {
+    #[default]
+    General,
+    AiMcp,
+    Diagnostics,
+}
+
 #[derive(Debug)]
 pub struct McpDiagViewState {
+    pub active_tab: SettingsSubTab,
     pub token_revealed: bool,
     pub settings_draft: AppSettings,
     pub settings_dirty: bool,
@@ -53,6 +62,7 @@ pub struct McpDiagViewState {
 impl Default for McpDiagViewState {
     fn default() -> Self {
         Self {
+            active_tab: SettingsSubTab::General,
             token_revealed: false,
             settings_draft: AppSettings::default(),
             settings_dirty: false,
@@ -68,15 +78,49 @@ impl CamoufoxApp {
             self.mcp_ui.settings_draft = self.settings.clone();
         }
 
+        // Clean 3-sub-tab switcher (eliminates giant scroll wall!)
+        ui.horizontal(|ui| {
+            theme::segmented_track(ui, |ui| {
+                if theme::segmented_button(
+                    ui,
+                    "Cài đặt chung",
+                    self.mcp_ui.active_tab == SettingsSubTab::General,
+                )
+                .clicked()
+                {
+                    self.mcp_ui.active_tab = SettingsSubTab::General;
+                }
+                if theme::segmented_button(
+                    ui,
+                    "Kết nối AI (MCP)",
+                    self.mcp_ui.active_tab == SettingsSubTab::AiMcp,
+                )
+                .clicked()
+                {
+                    self.mcp_ui.active_tab = SettingsSubTab::AiMcp;
+                }
+                if theme::segmented_button(
+                    ui,
+                    "Chẩn đoán & Nhật ký",
+                    self.mcp_ui.active_tab == SettingsSubTab::Diagnostics,
+                )
+                .clicked()
+                {
+                    self.mcp_ui.active_tab = SettingsSubTab::Diagnostics;
+                    self.spawn_refresh_diagnostics(ctx);
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
         egui::ScrollArea::vertical()
             .id_salt("mcp_diag_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 12.0;
-
-                self.render_mcp_config_card(ctx, ui);
-                self.render_global_settings_card(ctx, ui);
-                self.render_diagnostics_card(ctx, ui);
+            .show(ui, |ui| match self.mcp_ui.active_tab {
+                SettingsSubTab::General => self.render_global_settings_card(ctx, ui),
+                SettingsSubTab::AiMcp => self.render_mcp_config_card(ctx, ui),
+                SettingsSubTab::Diagnostics => self.render_diagnostics_card(ctx, ui),
             });
     }
 
@@ -175,15 +219,18 @@ impl CamoufoxApp {
 
             ui.add_space(10.0);
 
-            let wide = ui.available_width() >= 860.0;
             let mut copy_stdio = false;
             let mut copy_http = false;
 
-            if wide {
-                ui.columns(2, |cols| {
+            theme::responsive_two_col(
+                ui,
+                14.0,
+                860.0,
+                0.5,
+                |ui| {
                     render_mcp_snippet_box(
-                        &mut cols[0],
-                        "Stdio Mode (--mcp)",
+                        ui,
+                        "Stdio (--mcp)",
                         "Antigravity / Claude Code / Codex",
                         ACCENT_EMERALD,
                         BG_EMERALD_SOFT,
@@ -191,8 +238,10 @@ impl CamoufoxApp {
                         "mcp_stdio_block",
                         &mut copy_stdio,
                     );
+                },
+                |ui| {
                     render_mcp_snippet_box(
-                        &mut cols[1],
+                        ui,
                         "Streamable HTTP (/mcp)",
                         "Bearer Auth · 127.0.0.1",
                         ACCENT_CYAN,
@@ -201,30 +250,8 @@ impl CamoufoxApp {
                         "mcp_http_block",
                         &mut copy_http,
                     );
-                });
-            } else {
-                render_mcp_snippet_box(
-                    ui,
-                    "Stdio Mode (--mcp)",
-                    "Antigravity / Claude Code / Codex",
-                    ACCENT_EMERALD,
-                    BG_EMERALD_SOFT,
-                    &stdio_json,
-                    "mcp_stdio_block",
-                    &mut copy_stdio,
-                );
-                ui.add_space(8.0);
-                render_mcp_snippet_box(
-                    ui,
-                    "Streamable HTTP (/mcp)",
-                    "Bearer Auth · 127.0.0.1",
-                    ACCENT_CYAN,
-                    BG_CYAN_SOFT,
-                    &http_json_display,
-                    "mcp_http_block",
-                    &mut copy_http,
-                );
-            }
+                },
+            );
 
             if copy_stdio {
                 ctx.copy_text(stdio_json);
@@ -248,11 +275,7 @@ impl CamoufoxApp {
 
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::bold_text(
-                    "Cài đặt hệ thống (Global Settings)",
-                    15.0,
-                    TEXT_PRIMARY,
-                ));
+                ui.label(theme::bold_text("Cài đặt chung", 15.0, TEXT_PRIMARY));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let saving = self.saving_settings;
                     ui.add_enabled_ui(!saving, |ui| {
@@ -267,155 +290,183 @@ impl CamoufoxApp {
                     });
                 });
             });
-            ui.label(theme::muted_text(
-                "Cấu hình mặc định cho Auto-Update Core, Auto-Backup, Grid Tiler, Random Jitter và cổng Local API.",
-                12.0,
-            ));
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
             let draft = &mut self.mcp_ui.settings_draft;
             let dirty = &mut self.mcp_ui.settings_dirty;
-            let wide_cols = ui.available_width() >= 860.0;
 
-            let render_col1 = |ui: &mut egui::Ui, draft: &mut AppSettings, dirty: &mut bool| {
-                theme::subpanel_frame().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(theme::bold_text("Tự động & Cổng API", 12.5, ACCENT_INDIGO));
-                    ui.add_space(4.0);
+            // Group 1: Clean Linear/macOS-style Automation switches
+            theme::section_label(ui, "Tự động hóa");
+            ui.add_space(6.0);
+            theme::inset_row_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                if ui
+                    .checkbox(
+                        &mut draft.auto_update_cores,
+                        "Tự động cập nhật nhân trình duyệt mới",
+                    )
+                    .changed()
+                {
+                    *dirty = true;
+                }
+
+                if ui
+                    .checkbox(
+                        &mut draft.auto_sync_geoip_on_launch,
+                        "Tự đồng bộ múi giờ / GeoIP proxy xoay mỗi lần mở hồ sơ",
+                    )
+                    .changed()
+                {
+                    *dirty = true;
+                }
+                ui.label(theme::muted_text(
+                    "Proxy mới chưa kiểm tra sẽ luôn tự đồng bộ múi giờ khi mở.",
+                    11.0,
+                ));
+
+                ui.horizontal_wrapped(|ui| {
                     if ui
-                        .checkbox(&mut draft.auto_update_cores, "Tự động cập nhật Core")
+                        .checkbox(&mut draft.auto_backup_enabled, "Tự sao lưu định kỳ")
                         .changed()
                     {
                         *dirty = true;
                     }
+                    ui.add_space(16.0);
+                    ui.label(theme::muted_text("Giữ lại:", 12.0));
                     if ui
-                        .checkbox(&mut draft.auto_backup_enabled, "Bật Auto-Backup định kỳ")
+                        .add(
+                            egui::DragValue::new(&mut draft.auto_backup_keep)
+                                .range(1..=100)
+                                .suffix(" bản"),
+                        )
                         .changed()
                     {
                         *dirty = true;
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted_text("Giữ lại (bản):", 12.0));
-                        if ui
-                            .add(egui::DragValue::new(&mut draft.auto_backup_keep).range(1..=100))
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted_text("Bind Port:", 12.0));
-                        if ui
-                            .add(egui::DragValue::new(&mut draft.bind_port).range(1024..=65535))
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
-                    });
-                    ui.label(theme::muted_text(
-                        "Đổi cổng có hiệu lực khi khởi động lại.",
-                        10.5,
-                    ));
                 });
-            };
+            });
 
-            let render_col2 = |ui: &mut egui::Ui, draft: &mut AppSettings, dirty: &mut bool| {
-                theme::subpanel_frame().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(theme::bold_text("Lưới cửa sổ mặc định", 12.5, ACCENT_CYAN));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted_text("Số cột (0=Auto):", 12.0));
-                        if ui
-                            .add(egui::DragValue::new(&mut draft.default_grid_cols).range(0..=12))
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted_text("Số hàng (0=Auto):", 12.0));
-                        if ui
-                            .add(egui::DragValue::new(&mut draft.default_grid_rows).range(0..=12))
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted_text("Khoảng cách (px):", 12.0));
-                        if ui
-                            .add(egui::DragValue::new(&mut draft.default_grid_gap).range(0..=64))
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
-                    });
-                });
-            };
+            ui.add_space(14.0);
+            theme::section_divider(ui);
 
-            let render_col3 = |ui: &mut egui::Ui, draft: &mut AppSettings, dirty: &mut bool| {
-                theme::subpanel_frame().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(theme::bold_text(
-                        "Random Jitter mặc định",
-                        12.5,
-                        ACCENT_EMERALD,
-                    ));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted_text("Min delay (ms):", 12.0));
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut draft.default_jitter_min_ms)
-                                    .range(0..=2000),
-                            )
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
+            // Group 2: Network & Default Grid / Sync in strictly clipped responsive 2-col
+            let mut settings_state = (draft, dirty);
+            theme::responsive_two_col_mut(
+                ui,
+                16.0,
+                640.0,
+                0.5,
+                &mut settings_state,
+                |(draft, dirty), ui| {
+                    theme::section_label(ui, "Lưới cửa sổ & Cổng mạng");
+                    ui.add_space(6.0);
+                    theme::inset_row_frame().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted_text("Số cột (0 = Tự động):", 12.0));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut draft.default_grid_cols)
+                                        .range(0..=12),
+                                )
+                                .changed()
+                            {
+                                **dirty = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted_text("Số hàng (0 = Tự động):", 12.0));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut draft.default_grid_rows)
+                                        .range(0..=12),
+                                )
+                                .changed()
+                            {
+                                **dirty = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted_text("Khoảng cách:", 12.0));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut draft.default_grid_gap)
+                                        .range(0..=64)
+                                        .suffix(" px"),
+                                )
+                                .changed()
+                            {
+                                **dirty = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted_text("Cổng Local API:", 12.0));
+                            if ui
+                                .add(egui::DragValue::new(&mut draft.bind_port).range(1024..=65535))
+                                .changed()
+                            {
+                                **dirty = true;
+                            }
+                        });
+                        ui.label(theme::muted_text(
+                            "Đổi cổng có hiệu lực khi khởi động lại ứng dụng.",
+                            11.0,
+                        ));
                     });
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted_text("Max delay (ms):", 12.0));
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut draft.default_jitter_max_ms)
-                                    .range(0..=3000),
-                            )
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
+                },
+                |(draft, dirty), ui| {
+                    theme::section_label(ui, "Độ trễ đồng bộ mặc định");
+                    ui.add_space(6.0);
+                    theme::inset_row_frame().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted_text("Độ trễ tối thiểu:", 12.0));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut draft.default_jitter_min_ms)
+                                        .range(0..=2000)
+                                        .suffix(" ms"),
+                                )
+                                .changed()
+                            {
+                                **dirty = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted_text("Độ trễ tối đa:", 12.0));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut draft.default_jitter_max_ms)
+                                        .range(0..=3000)
+                                        .suffix(" ms"),
+                                )
+                                .changed()
+                            {
+                                **dirty = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted_text("Độ lệch click:", 12.0));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut draft.default_click_jitter_px)
+                                        .range(0..=20)
+                                        .prefix("±")
+                                        .suffix(" px"),
+                                )
+                                .changed()
+                            {
+                                **dirty = true;
+                            }
+                        });
                     });
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted_text("Click ±px:", 12.0));
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut draft.default_click_jitter_px)
-                                    .range(0..=20),
-                            )
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
-                    });
-                });
-            };
-
-            if wide_cols {
-                ui.columns(3, |cols| {
-                    render_col1(&mut cols[0], draft, dirty);
-                    render_col2(&mut cols[1], draft, dirty);
-                    render_col3(&mut cols[2], draft, dirty);
-                });
-            } else {
-                render_col1(ui, draft, dirty);
-                ui.add_space(8.0);
-                render_col2(ui, draft, dirty);
-                ui.add_space(8.0);
-                render_col3(ui, draft, dirty);
-            }
+                },
+            );
         });
 
         if save_clicked {
@@ -599,16 +650,7 @@ impl CamoufoxApp {
                 });
             };
 
-            if ui.available_width() >= 860.0 {
-                ui.columns(2, |cols| {
-                    render_relays(&mut cols[0]);
-                    render_running(&mut cols[1]);
-                });
-            } else {
-                render_relays(ui);
-                ui.add_space(8.0);
-                render_running(ui);
-            }
+            theme::responsive_two_col(ui, 14.0, 860.0, 0.5, render_relays, render_running);
 
             ui.add_space(10.0);
 

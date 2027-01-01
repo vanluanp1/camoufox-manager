@@ -1,6 +1,6 @@
 [package]
 name = "camoufox-manager"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Cross-platform Dual-Engine Antidetect Profile Manager (Camoucat Firefox + fingerprint-chromium) with Local Proxy Relay, Window Tiler, Action Synchronizer, Backup/Restore, and MCP Server"
 license = "MIT"

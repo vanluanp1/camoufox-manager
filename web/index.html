@@ -804,6 +804,13 @@
                     <input type="checkbox" id="set-auto-backup-enabled" class="checkbox">
                     <span>Bật Auto-Backup định kỳ (<code>auto_backup_enabled</code>)</span>
                   </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-auto-sync-geoip-launch" class="checkbox">
+                    <span>
+                      Tự check lại GeoIP/Timezone proxy mỗi lần mở (hỗ trợ proxy xoay)
+                      <span class="field-hint" style="display:block;margin-top:2px;">Proxy chưa kiểm tra luôn tự đồng bộ múi giờ khi mở</span>
+                    </span>
+                  </label>
                   <div class="field">
                     <label class="field-label" for="set-auto-backup-keep">Số bản backup giữ lại (<code>auto_backup_keep</code>)</label>
                     <input type="number" id="set-auto-backup-keep" class="input" min="1" max="100" value="5">
@@ -939,7 +946,10 @@
             <input type="text" id="prof-name" class="input" required placeholder="VD: FB Ads US #01">
           </div>
           <div class="field">
-            <label class="field-label" for="prof-os">Hệ điều hành giả lập (OS Target)</label>
+            <div class="field-label-row">
+              <label class="field-label" for="prof-os">Hệ điều hành giả lập (OS Target)</label>
+              <span id="prof-os-host-hint" class="field-hint"></span>
+            </div>
             <select id="prof-os" class="select">
               <option value="windows">Windows (10/11)</option>
               <option value="macos">macOS (Apple Silicon / Intel)</option>
@@ -979,13 +989,35 @@
           </div>
         </div>
 
-        <div class="grid-2">
-          <div class="field">
-            <label class="field-label" for="prof-proxy">Proxy gán cho Profile</label>
+        <!-- 3-Mode Proxy Selector -->
+        <div class="field">
+          <div class="field-label-row">
+            <label class="field-label">Proxy gán cho Profile</label>
+            <div class="segmented segmented-sm" id="prof-proxy-mode-group" role="group" aria-label="Chế độ Proxy">
+              <button type="button" class="segmented-btn active" data-proxy-mode="direct">Direct</button>
+              <button type="button" class="segmented-btn" data-proxy-mode="saved">Từ kho Proxy (<span id="prof-proxy-saved-count">0</span>)</button>
+              <button type="button" class="segmented-btn" data-proxy-mode="inline">+ Nhập Proxy mới</button>
+            </div>
+          </div>
+
+          <div id="prof-proxy-direct-hint" class="field-hint">Kết nối trực tiếp (không dùng proxy trung gian).</div>
+
+          <div id="prof-proxy-saved-wrap" class="hidden">
             <select id="prof-proxy" class="select">
               <option value="">Direct (Không dùng Proxy)</option>
             </select>
+            <div id="prof-proxy-empty-hint" class="field-hint hidden">
+              Kho Proxy đang trống. <button type="button" id="btn-switch-inline-proxy" class="btn-link">Chuyển sang + Nhập Proxy mới →</button>
+            </div>
           </div>
+
+          <div id="prof-proxy-inline-wrap" class="stack-sm hidden">
+            <input type="text" id="prof-proxy-inline" class="input mono-sm" placeholder="host:port:user:pass hoặc socks5://user:pass@host:port">
+            <span class="field-hint">Hỗ trợ <code>host:port</code>, <code>host:port:user:pass</code>, <code>http://...</code>, <code>https://...</code>, <code>socks5://...</code> — sẽ tự lưu vào Kho Proxy và gắn cho Profile khi bấm Lưu.</span>
+          </div>
+        </div>
+
+        <div class="grid-2">
           <div class="field">
             <label class="field-label">Chính sách phiên bản Core</label>
             <div class="inline-policy-row">
@@ -997,11 +1029,10 @@
               <datalist id="core-version-suggestions"></datalist>
             </div>
           </div>
-        </div>
-
-        <div class="field">
-          <label class="field-label" for="prof-notes">Ghi chú (Notes)</label>
-          <textarea id="prof-notes" class="textarea" rows="2" placeholder="Thông tin tài khoản, lưu ý sử dụng..."></textarea>
+          <div class="field">
+            <label class="field-label" for="prof-notes">Ghi chú (Notes)</label>
+            <input type="text" id="prof-notes" class="input" placeholder="Thông tin tài khoản, lưu ý sử dụng...">
+          </div>
         </div>
 
         <label class="checkbox-row">
@@ -1009,17 +1040,19 @@
           <span><strong>Bật Debug Port cho Sync / MCP</strong> (Opt-in — để trống nếu muốn điểm anti-detect sạch 100%)</span>
         </label>
 
-        <!-- Fingerprint Preview JSON -->
-        <div class="field">
-          <div class="field-label-row">
-            <label class="field-label" for="prof-fp-json">Fingerprint Preview (JSON)</label>
+        <!-- Collapsible Fingerprint Preview JSON -->
+        <details id="prof-fp-details" class="collapsible-box fp-details">
+          <summary class="collapsible-summary fp-summary">
+            <span class="fp-summary-label">▸ Xem Fingerprint Preview (JSON)</span>
             <button type="button" id="btn-randomize-fp" class="btn btn-secondary btn-xs">
-              🎲 Ngẫu nhiên Fingerprint (Randomize)
+              🎲 Random Fingerprint
             </button>
+          </summary>
+          <div class="collapsible-body stack-sm">
+            <textarea id="prof-fp-json" class="textarea mono fp-preview" rows="6" readonly placeholder="Fingerprint chuẩn Rust sẽ tự động được sinh dựa trên Engine và OS khi lưu profile."></textarea>
+            <span id="prof-fp-hint" class="field-hint">Nhấn "Random Fingerprint" để tạo lại bộ thông số User-Agent, WebGL, Screen, Seed.</span>
           </div>
-          <textarea id="prof-fp-json" class="textarea mono fp-preview" rows="6" readonly placeholder="Fingerprint chuẩn Rust sẽ tự động được sinh dựa trên Engine và OS khi lưu profile."></textarea>
-          <span id="prof-fp-hint" class="field-hint">Nhấn "Ngẫu nhiên Fingerprint" để tạo lại bộ thông số User-Agent, WebGL, Screen, Seed.</span>
-        </div>
+        </details>
 
         <div id="prof-form-error" class="alert-banner alert-danger hidden"></div>
 

@@ -46,6 +46,10 @@ struct Cli {
     /// Disable automatic browser core update checks on startup
     #[arg(long)]
     no_auto_update: bool,
+
+    /// Initial GUI tab to open (profiles, proxies, sync, cores, backup, settings)
+    #[arg(long, hide = true)]
+    tab: Option<String>,
 }
 
 /// Custom tracing layer forwarding formatted events into the redacted in-memory diagnostics buffer.
@@ -356,11 +360,14 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    let gui_result = gui::launch_desktop_gui_with_warning(
+    let initial_tab = cli.tab.as_deref().and_then(gui::NavView::from_cli_arg);
+
+    let gui_result = gui::launch_desktop_gui_with_options(
         Arc::clone(&state),
         rt.handle().clone(),
         port,
         startup_warning,
+        initial_tab,
     );
 
     tracing::info!("desktop GUI closed; shutting down background server, browsers, and relays");

@@ -23,38 +23,40 @@ pub const FONT_KEY_BOLD: &str = "noto_sans_bold";
 pub const FONT_FAMILY_BOLD: &str = "Bold";
 
 // ============================================================================
-// Dark Slate Color Palette
+// Obsidian Matte Dark Palette (Dolphin{anty} / GPM / Linear Aesthetic)
 // ============================================================================
 
-pub const BG_WINDOW: Color32 = Color32::from_rgb(11, 15, 23); // #0b0f17
-pub const BG_PANEL: Color32 = Color32::from_rgb(17, 24, 39); // #111827
-pub const BG_CARD: Color32 = Color32::from_rgb(21, 30, 47); // #151e2f
-pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(27, 38, 59); // #1b263b
-pub const BG_INPUT: Color32 = Color32::from_rgb(15, 23, 42); // #0f172a
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(30, 41, 59); // #1e293b
+pub const BG_WINDOW: Color32 = Color32::from_rgb(9, 12, 18); // #090c12
+pub const BG_PANEL: Color32 = Color32::from_rgb(13, 17, 26); // #0d111a
+pub const BG_CARD: Color32 = Color32::from_rgb(17, 22, 34); // #111622
+pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(22, 29, 45); // #161d2d
+pub const BG_INPUT: Color32 = Color32::from_rgb(12, 16, 25); // #0c1019
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(25, 34, 52); // #192234
+pub const BG_ROW_ALT: Color32 = Color32::from_rgb(14, 19, 30); // #0e131e
 
-pub const STROKE_SUBTLE: Color32 = Color32::from_rgb(36, 48, 71); // #243047
-pub const STROKE_STRONG: Color32 = Color32::from_rgb(51, 65, 85); // #334155
+pub const STROKE_SUBTLE: Color32 = Color32::from_rgb(28, 37, 56); // #1c2538
+pub const STROKE_STRONG: Color32 = Color32::from_rgb(42, 54, 80); // #2a3650
+pub const ROW_DIVIDER: Color32 = Color32::from_rgb(24, 32, 50); // #182032
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249); // #f1f5f9
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 184); // #94a3b8
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 139); // #64748b
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 168, 191); // #9aa8bf
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(131, 146, 171); // #8392ab
 
-pub const ACCENT_INDIGO: Color32 = Color32::from_rgb(99, 102, 241); // #6366f1
+pub const ACCENT_INDIGO: Color32 = Color32::from_rgb(79, 110, 247); // #4f6ef7
 pub const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248); // #38bdf8
 pub const ACCENT_ORANGE: Color32 = Color32::from_rgb(249, 115, 22); // #f97316
 pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129); // #10b981
-pub const ACCENT_ROSE: Color32 = Color32::from_rgb(244, 63, 94); // #f43f5e
+pub const ACCENT_ROSE: Color32 = Color32::from_rgb(239, 68, 68); // #ef4444
 pub const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11); // #f59e0b
 
-// Soft badge & banner backgrounds
-pub const BG_INDIGO_SOFT: Color32 = Color32::from_rgb(33, 36, 72);
-pub const BG_CYAN_SOFT: Color32 = Color32::from_rgb(19, 46, 66);
-pub const BG_ORANGE_SOFT: Color32 = Color32::from_rgb(64, 34, 22);
-pub const BG_EMERALD_SOFT: Color32 = Color32::from_rgb(15, 51, 44);
-pub const BG_ROSE_SOFT: Color32 = Color32::from_rgb(66, 23, 35);
-pub const BG_AMBER_SOFT: Color32 = Color32::from_rgb(64, 46, 18);
-pub const BG_SLATE_SOFT: Color32 = Color32::from_rgb(30, 41, 59);
+// Soft low-opacity tinted badge & banner fills (premultiplied RGBA for const safety & clean alpha blending)
+pub const BG_INDIGO_SOFT: Color32 = Color32::from_rgba_premultiplied(11, 16, 35, 36);
+pub const BG_CYAN_SOFT: Color32 = Color32::from_rgba_premultiplied(7, 22, 29, 30);
+pub const BG_ORANGE_SOFT: Color32 = Color32::from_rgba_premultiplied(33, 15, 3, 34);
+pub const BG_EMERALD_SOFT: Color32 = Color32::from_rgba_premultiplied(2, 23, 16, 32);
+pub const BG_ROSE_SOFT: Color32 = Color32::from_rgba_premultiplied(30, 9, 9, 32);
+pub const BG_AMBER_SOFT: Color32 = Color32::from_rgba_premultiplied(31, 20, 1, 32);
+pub const BG_SLATE_SOFT: Color32 = Color32::from_rgba_premultiplied(15, 17, 20, 26);
 
 // ============================================================================
 // Embedded Icon & Font Loaders
@@ -174,8 +176,8 @@ pub fn apply_dark_slate_theme(ctx: &egui::Context) {
     visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
 
     visuals.widgets.hovered.bg_fill = BG_CARD_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(38, 51, 74);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_INDIGO);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(34, 46, 68);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, STROKE_STRONG);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
     visuals.widgets.hovered.expansion = 0.0;
@@ -253,8 +255,16 @@ pub fn card_frame() -> Frame {
     Frame::NONE
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(14))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(16))
+}
+
+pub fn table_card_frame() -> Frame {
+    Frame::NONE
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(0))
 }
 
 pub fn subpanel_frame() -> Frame {
@@ -265,20 +275,39 @@ pub fn subpanel_frame() -> Frame {
         .inner_margin(Margin::same(10))
 }
 
-pub fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    card_frame().show(ui, add_contents).inner
+/// Borderless soft inset surface for flat rows & summary blocks (avoids heavy boxes-inside-boxes).
+pub fn inset_row_frame() -> Frame {
+    Frame::NONE
+        .fill(BG_CARD_HOVER)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 9))
 }
 
-pub fn pill_badge(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32) {
-    Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, fg.linear_multiply(0.35)))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(6, 1))
+pub fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    card_frame()
         .show(ui, |ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.label(bold_text(label, 11.0, fg));
-        });
+            ui.set_min_width(ui.available_width());
+            add_contents(ui)
+        })
+        .inner
+}
+
+pub fn pill_badge(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32) -> egui::Response {
+    let font_id = FontId::new(11.0, FontFamily::Name(FONT_FAMILY_BOLD.into()));
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, fg);
+    let pad_x = 7.0_f32;
+    let pad_y = 3.0_f32;
+    let width = (pad_x * 2.0 + galley.size().x).ceil();
+    let height = (pad_y * 2.0 + galley.size().y).ceil().max(20.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), bg);
+        let text_pos = egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5);
+        painter.galley(text_pos, galley, fg);
+    }
+    response
 }
 
 pub fn dot_pill_badge(
@@ -287,44 +316,87 @@ pub fn dot_pill_badge(
     dot_color: Color32,
     fg: Color32,
     bg: Color32,
-) {
-    Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, fg.linear_multiply(0.35)))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 3.2, dot_color);
-                ui.label(bold_text(label, 11.0, fg));
-            });
-        });
+) -> egui::Response {
+    let font_id = FontId::new(11.0, FontFamily::Name(FONT_FAMILY_BOLD.into()));
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, fg);
+    let pad_x = 8.0_f32;
+    let pad_y = 3.0_f32;
+    let dot_r = 3.0_f32;
+    let dot_gap = 5.0_f32;
+    let width = (pad_x * 2.0 + dot_r * 2.0 + dot_gap + galley.size().x).ceil();
+    let height = (pad_y * 2.0 + galley.size().y.max(dot_r * 2.0))
+        .ceil()
+        .max(20.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), bg);
+        let dot_center = egui::pos2(rect.left() + pad_x + dot_r, rect.center().y);
+        painter.circle_filled(dot_center, dot_r, dot_color);
+        let text_pos = egui::pos2(
+            dot_center.x + dot_r + dot_gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, fg);
+    }
+    response
 }
 
-pub fn stat_chip(ui: &mut egui::Ui, label: &str, value: &str, dot_color: Color32) {
-    Frame::NONE
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 3.5, dot_color);
-                ui.label(RichText::new(label).size(12.0).color(TEXT_SECONDARY));
-                ui.label(bold_text(value, 12.5, TEXT_PRIMARY));
-            });
-        });
+pub fn stat_chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    dot_color: Color32,
+) -> egui::Response {
+    let label_galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::new(11.5, FontFamily::Proportional),
+        TEXT_SECONDARY,
+    );
+    let value_galley = ui.painter().layout_no_wrap(
+        value.to_string(),
+        FontId::new(12.0, FontFamily::Name(FONT_FAMILY_BOLD.into())),
+        TEXT_PRIMARY,
+    );
+    let pad_x = 9.0_f32;
+    let pad_y = 4.0_f32;
+    let dot_r = 3.0_f32;
+    let gap = 5.0_f32;
+    let width =
+        (pad_x * 2.0 + dot_r * 2.0 + gap + label_galley.size().x + gap + value_galley.size().x)
+            .ceil();
+    let content_h = label_galley
+        .size()
+        .y
+        .max(value_galley.size().y)
+        .max(dot_r * 2.0);
+    let height = (pad_y * 2.0 + content_h).ceil().max(22.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(28, 38, 59, 130),
+            Stroke::new(1.0_f32, STROKE_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        let dot_center = egui::pos2(rect.left() + pad_x + dot_r, rect.center().y);
+        painter.circle_filled(dot_center, dot_r, dot_color);
+        let label_x = dot_center.x + dot_r + gap;
+        let label_pos = egui::pos2(label_x, rect.center().y - label_galley.size().y * 0.5);
+        let value_x = label_x + label_galley.size().x + gap;
+        let value_pos = egui::pos2(value_x, rect.center().y - value_galley.size().y * 0.5);
+        painter.galley(label_pos, label_galley, TEXT_SECONDARY);
+        painter.galley(value_pos, value_galley, TEXT_PRIMARY);
+    }
+    response
 }
 
 pub fn alert_banner(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
     Frame::NONE
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
+        .stroke(Stroke::new(1.0_f32, border.linear_multiply(0.55)))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -352,7 +424,7 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    styled_button(ui, label, BG_ELEVATED, TEXT_PRIMARY, STROKE_STRONG)
+    styled_button(ui, label, BG_ELEVATED, TEXT_PRIMARY, STROKE_SUBTLE)
 }
 
 pub fn emerald_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -361,7 +433,7 @@ pub fn emerald_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         label,
         Color32::from_rgb(13, 148, 104),
         Color32::WHITE,
-        ACCENT_EMERALD,
+        Color32::from_rgb(16, 165, 118),
     )
 }
 
@@ -371,7 +443,7 @@ pub fn amber_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         label,
         Color32::from_rgb(180, 110, 10),
         Color32::WHITE,
-        ACCENT_AMBER,
+        Color32::from_rgb(200, 125, 15),
     )
 }
 
@@ -381,45 +453,262 @@ pub fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         label,
         Color32::from_rgb(190, 38, 68),
         Color32::WHITE,
-        ACCENT_ROSE,
+        Color32::from_rgb(210, 50, 80),
     )
 }
 
 pub fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    styled_button(
-        ui,
-        label,
-        Color32::TRANSPARENT,
-        TEXT_SECONDARY,
-        STROKE_SUBTLE,
-    )
+    let btn = egui::Button::new(bold_text(label, 12.0, TEXT_SECONDARY))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(6));
+    ui.add(btn)
 }
 
 pub fn compact_button(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) -> egui::Response {
     let prev_pad = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = Vec2::new(5.5, 2.5);
-    let btn = egui::Button::new(bold_text(label, 10.5, fg))
+    ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
+    let btn = egui::Button::new(bold_text(label, 11.0, fg))
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, fg.linear_multiply(0.35)))
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(6))
-        .min_size(Vec2::new(0.0, 21.0));
+        .min_size(Vec2::new(0.0, 23.0));
+    let resp = ui.add(btn);
+    ui.spacing_mut().button_padding = prev_pad;
+    resp
+}
+
+/// Low-noise ghost action button for table rows: quiet transparent resting state, crisp highlight on hover.
+pub fn row_ghost_button(ui: &mut egui::Ui, label: &str, fg: Color32) -> egui::Response {
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
+    let btn = egui::Button::new(RichText::new(label).size(11.5).color(fg))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(Vec2::new(0.0, 24.0));
     let resp = ui.add(btn);
     ui.spacing_mut().button_padding = prev_pad;
     resp
 }
 
 pub fn segmented_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
     let (bg, fg, stroke) = if active {
-        (ACCENT_INDIGO, Color32::WHITE, ACCENT_INDIGO)
+        (ACCENT_INDIGO, Color32::WHITE, Stroke::NONE)
     } else {
-        (BG_INPUT, TEXT_SECONDARY, STROKE_SUBTLE)
+        (Color32::TRANSPARENT, TEXT_SECONDARY, Stroke::NONE)
     };
     let btn = egui::Button::new(bold_text(label, 12.0, fg))
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, stroke))
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(6))
         .min_size(Vec2::new(0.0, 26.0));
-    ui.add(btn)
+    let resp = ui.add(btn);
+    ui.spacing_mut().button_padding = prev_pad;
+    resp
+}
+
+pub fn segmented_track<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    Frame::NONE
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                add_contents(ui)
+            })
+            .inner
+        })
+        .inner
+}
+
+pub fn section_label(ui: &mut egui::Ui, label: &str) {
+    ui.label(bold_text(label, 11.5, ACCENT_INDIGO));
+}
+
+/// Strictly clipped responsive 2-column layout helper replacing `egui::Ui::columns(...)`.
+///
+/// - Below `min_two_col_w`, stacks `add_left` then `add_right` in a single full-width column.
+/// - At or above `min_two_col_w`, allocates two strictly non-overlapping clipped child regions
+///   (`left_w + gap + right_w <= avail_w`) and advances the parent cursor by `max(left_h, right_h)`
+///   so cards can NEVER overlap each other or bleed off the right window edge.
+pub fn responsive_two_col(
+    ui: &mut egui::Ui,
+    gap: f32,
+    min_two_col_w: f32,
+    left_ratio: f32,
+    add_left: impl FnOnce(&mut egui::Ui),
+    add_right: impl FnOnce(&mut egui::Ui),
+) {
+    responsive_two_col_mut(
+        ui,
+        gap,
+        min_two_col_w,
+        left_ratio,
+        &mut (),
+        |_, ui| add_left(ui),
+        |_, ui| add_right(ui),
+    );
+}
+
+/// Variant of [`responsive_two_col`] that threads shared mutable state `&mut T` sequentially
+/// into the left and right column closures without triggering Rust double-mutable-borrow errors.
+pub fn responsive_two_col_mut<T: ?Sized>(
+    ui: &mut egui::Ui,
+    gap: f32,
+    min_two_col_w: f32,
+    left_ratio: f32,
+    state: &mut T,
+    add_left: impl FnOnce(&mut T, &mut egui::Ui),
+    add_right: impl FnOnce(&mut T, &mut egui::Ui),
+) {
+    let avail_w = ui.available_width().floor().max(1.0);
+    if avail_w < min_two_col_w {
+        ui.vertical(|ui| {
+            ui.set_max_width(avail_w);
+            add_left(state, ui);
+            ui.add_space(gap);
+            add_right(state, ui);
+        });
+        return;
+    }
+
+    let left_w = ((avail_w - gap) * left_ratio.clamp(0.2, 0.8))
+        .floor()
+        .max(1.0);
+    let right_w = (avail_w - gap - left_w).floor().max(1.0);
+    let top_left = ui.cursor().min;
+
+    let left_bounds = egui::Rect::from_min_size(top_left, Vec2::new(left_w, 10_000.0));
+    let right_bounds = egui::Rect::from_min_size(
+        egui::pos2(top_left.x + left_w + gap, top_left.y),
+        Vec2::new(right_w, 10_000.0),
+    );
+
+    let left_h = {
+        let mut left_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(left_bounds)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        left_ui.set_max_width(left_w);
+        left_ui.set_clip_rect(left_bounds.intersect(ui.clip_rect()));
+        add_left(state, &mut left_ui);
+        left_ui.min_rect().height()
+    };
+
+    let right_h = {
+        let mut right_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(right_bounds)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        right_ui.set_max_width(right_w);
+        right_ui.set_clip_rect(right_bounds.intersect(ui.clip_rect()));
+        add_right(state, &mut right_ui);
+        right_ui.min_rect().height()
+    };
+
+    let max_h = left_h.max(right_h).max(1.0);
+    ui.allocate_exact_size(Vec2::new(avail_w, max_h), egui::Sense::empty());
+}
+
+/// Slice a full-width row rect into non-overlapping column rects from a list of widths.
+pub fn slice_row_columns<const N: usize>(
+    row_rect: egui::Rect,
+    widths: [f32; N],
+) -> [egui::Rect; N] {
+    let mut out = [egui::Rect::NOTHING; N];
+    let mut x = row_rect.left();
+    for (i, w) in widths.into_iter().enumerate() {
+        out[i] = egui::Rect::from_min_size(
+            egui::pos2(x, row_rect.top()),
+            Vec2::new(w, row_rect.height()),
+        );
+        x += w;
+    }
+    out
+}
+
+/// Render a 1-line vertically-centered left-aligned table cell inside an exact column rect
+/// without mutating the parent row cursor.
+pub fn table_cell_mid_left(
+    ui: &mut egui::Ui,
+    col_rect: egui::Rect,
+    pad_left: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let band_h = col_rect.height().min(28.0);
+    let cy = col_rect.center().y;
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(col_rect.left() + pad_left, cy - band_h * 0.5),
+        egui::pos2(
+            (col_rect.right() - 6.0).max(col_rect.left() + pad_left + 4.0),
+            cy + band_h * 0.5,
+        ),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(col_rect.intersect(ui.clip_rect()));
+    add_contents(&mut child);
+}
+
+/// Render a 1-line vertically-centered right-aligned table cell inside an exact column rect
+/// without mutating the parent row cursor.
+pub fn table_cell_mid_right(
+    ui: &mut egui::Ui,
+    col_rect: egui::Rect,
+    pad_right: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let band_h = col_rect.height().min(28.0);
+    let cy = col_rect.center().y;
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(col_rect.left() + 4.0, cy - band_h * 0.5),
+        egui::pos2(
+            (col_rect.right() - pad_right).max(col_rect.left() + 8.0),
+            cy + band_h * 0.5,
+        ),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    child.set_clip_rect(col_rect.intersect(ui.clip_rect()));
+    add_contents(&mut child);
+}
+
+/// Render a 2-line stacked top-down table cell inside an exact column rect without vertical clipping
+/// and without mutating the parent row cursor.
+pub fn table_cell_stacked(
+    ui: &mut egui::Ui,
+    col_rect: egui::Rect,
+    pad_left: f32,
+    pad_top: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(col_rect.left() + pad_left, col_rect.top() + pad_top),
+        egui::pos2(
+            (col_rect.right() - 6.0).max(col_rect.left() + pad_left + 4.0),
+            (col_rect.bottom() - 4.0).max(col_rect.top() + pad_top + 4.0),
+        ),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    child.set_clip_rect(col_rect.intersect(ui.clip_rect()));
+    add_contents(&mut child);
 }
 
 pub fn section_divider(ui: &mut egui::Ui) {
@@ -664,6 +953,251 @@ mod tests {
             BG_INPUT
         );
         assert!(ctx.style_of(egui::Theme::Light).visuals.dark_mode);
+    }
+
+    #[test]
+    fn table_row_and_dot_pill_badge_geometry_stays_compact_and_aligned() {
+        let ctx = egui::Context::default();
+        apply_dark_slate_theme(&ctx);
+
+        let mut pill_rect = egui::Rect::NOTHING;
+        let mut stacked_bottom = 0.0_f32;
+        let mut row0_rect = egui::Rect::NOTHING;
+        let mut row1_rect = egui::Rect::NOTHING;
+        let mut col_rects = [egui::Rect::NOTHING; 3];
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                Vec2::new(1000.0, 400.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                let (r0, _) = ui.allocate_exact_size(Vec2::new(900.0, 60.0), egui::Sense::empty());
+                row0_rect = r0;
+                col_rects = slice_row_columns(r0, [400.0, 200.0, 300.0]);
+
+                table_cell_stacked(ui, col_rects[0], 8.0, 7.0, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(bold_text("Profile 01", 13.0, TEXT_PRIMARY));
+                    let r2 = ui.label(muted_text("Ecommerce", 11.0));
+                    stacked_bottom = r2.rect.bottom();
+                });
+
+                table_cell_mid_left(ui, col_rects[1], 8.0, |ui| {
+                    pill_rect =
+                        dot_pill_badge(ui, "Stopped", TEXT_MUTED, TEXT_SECONDARY, BG_SLATE_SOFT)
+                            .rect;
+                });
+
+                table_cell_mid_right(ui, col_rects[2], 16.0, |ui| {
+                    let _ = row_ghost_button(ui, "Xóa", ACCENT_ROSE);
+                });
+
+                let (r1, _) = ui.allocate_exact_size(Vec2::new(900.0, 60.0), egui::Sense::empty());
+                row1_rect = r1;
+            });
+        });
+
+        assert_eq!(col_rects[0].width(), 400.0);
+        assert_eq!(col_rects[1].left(), col_rects[0].right());
+        assert_eq!(col_rects[2].left(), col_rects[1].right());
+        assert_eq!(col_rects[2].right() - col_rects[0].left(), 900.0);
+        assert!(
+            (row1_rect.top() - row0_rect.bottom()).abs() < 0.01,
+            "consecutive rows must not overlap: row0.bottom={} vs row1.top={}",
+            row0_rect.bottom(),
+            row1_rect.top()
+        );
+        assert!(
+            pill_rect.height() <= 24.0,
+            "dot_pill_badge must stay compact (~20px), got {}px",
+            pill_rect.height()
+        );
+        assert!(
+            stacked_bottom <= row0_rect.bottom() - 4.0,
+            "2nd line ({stacked_bottom}) must fit cleanly inside row bottom ({})",
+            row0_rect.bottom()
+        );
+    }
+
+    #[test]
+    fn dot_pill_badge_inside_right_to_left_stays_within_parent_bounds() {
+        let ctx = egui::Context::default();
+        apply_dark_slate_theme(&ctx);
+
+        let mut parent_max_right = 0.0_f32;
+        let mut badge_rect = egui::Rect::NOTHING;
+        let mut chip_rect = egui::Rect::NOTHING;
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                Vec2::new(600.0, 200.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                card(ui, |ui| {
+                    parent_max_right = ui.max_rect().right();
+                    ui.horizontal(|ui| {
+                        ui.label(bold_text("Firefox — Camoucat", 15.0, TEXT_PRIMARY));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            badge_rect = dot_pill_badge(
+                                ui,
+                                "Đã mới nhất",
+                                ACCENT_EMERALD,
+                                ACCENT_EMERALD,
+                                BG_EMERALD_SOFT,
+                            )
+                            .rect;
+                            chip_rect = stat_chip(ui, "Đang chạy", "3", ACCENT_EMERALD).rect;
+                        });
+                    });
+                });
+            });
+        });
+
+        assert!(
+            badge_rect.right() <= parent_max_right + 0.5,
+            "dot_pill_badge overflowed right edge in RTL: badge.right={} > parent.right={}",
+            badge_rect.right(),
+            parent_max_right
+        );
+        assert!(
+            badge_rect.height() <= 24.0,
+            "dot_pill_badge stretched vertically: {}px",
+            badge_rect.height()
+        );
+        assert!(
+            chip_rect.right() <= badge_rect.left() + 0.5,
+            "stat_chip in RTL should sit cleanly left of badge: chip.right={} vs badge.left={}",
+            chip_rect.right(),
+            badge_rect.left()
+        );
+    }
+
+    #[test]
+    fn responsive_two_col_prevents_overlap_and_respects_bounds() {
+        let ctx = egui::Context::default();
+        apply_dark_slate_theme(&ctx);
+
+        // Wide layout (>= 960px): strictly non-overlapping side-by-side columns
+        let mut parent_right = 0.0_f32;
+        let mut left_rect = egui::Rect::NOTHING;
+        let mut right_rect = egui::Rect::NOTHING;
+        let mut after_top = 0.0_f32;
+
+        let raw_wide = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                Vec2::new(1120.0, 600.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw_wide, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                parent_right = ui.max_rect().right();
+                responsive_two_col(
+                    ui,
+                    16.0,
+                    960.0,
+                    0.5,
+                    |ui| {
+                        left_rect = card_frame()
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label("Left card content");
+                                ui.add_space(60.0);
+                            })
+                            .response
+                            .rect;
+                    },
+                    |ui| {
+                        right_rect = card_frame()
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label("Right card content");
+                                ui.add_space(90.0);
+                            })
+                            .response
+                            .rect;
+                    },
+                );
+                after_top = ui.cursor().top();
+            });
+        });
+
+        assert!(
+            left_rect.right() + 16.0 <= right_rect.left() + 0.5,
+            "left card ({}) overlapped right card ({}) with 16px gap",
+            left_rect.right(),
+            right_rect.left()
+        );
+        assert!(
+            right_rect.right() <= parent_right + 0.5,
+            "right card ({}) overflowed parent right edge ({parent_right})",
+            right_rect.right()
+        );
+        assert!(
+            after_top >= left_rect.bottom().max(right_rect.bottom()) - 0.5,
+            "next widget ({after_top}) overlapped taller column ({})",
+            left_rect.bottom().max(right_rect.bottom())
+        );
+
+        // Narrow layout (< 960px): stacks cleanly in 1 column without overlap
+        let mut narrow_left = egui::Rect::NOTHING;
+        let mut narrow_right = egui::Rect::NOTHING;
+        let raw_narrow = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                Vec2::new(700.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_narrow, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                responsive_two_col(
+                    ui,
+                    16.0,
+                    960.0,
+                    0.5,
+                    |ui| {
+                        narrow_left = card_frame()
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label("Top stacked card");
+                            })
+                            .response
+                            .rect;
+                    },
+                    |ui| {
+                        narrow_right = card_frame()
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label("Bottom stacked card");
+                            })
+                            .response
+                            .rect;
+                    },
+                );
+            });
+        });
+
+        assert!(
+            narrow_right.top() >= narrow_left.bottom() + 15.0,
+            "narrow stacked cards overlapped: left.bottom={} vs right.top={}",
+            narrow_left.bottom(),
+            narrow_right.top()
+        );
     }
 
     fn parse_ttf_cmap_codepoints(ttf: &[u8]) -> std::collections::HashSet<u32> {

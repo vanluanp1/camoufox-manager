@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/vanluanp1/camoufox-manager/releases/latest">
-    <img alt="Release: v0.1.3" src="https://img.shields.io/badge/Release-v0.1.3-0ea5e9" />
+    <img alt="Release: v0.1.4" src="https://img.shields.io/badge/Release-v0.1.4-0ea5e9" />
   </a>
   <a href="https://github.com/vanluanp1/camoufox-manager/actions/workflows/release.yml">
     <img alt="CI & Release" src="https://github.com/vanluanp1/camoufox-manager/actions/workflows/release.yml/badge.svg" />
@@ -303,9 +303,9 @@ First-run checklist:
 3. Open **Profiles** → click **+ Create Profile** → pick engine, target OS, and proxy → save and launch.
 
 ### 1. Profiles
-* Create, edit, clone, filter (by engine, group, tag, search text), and bulk-operate (**Launch / Stop / Assign Proxy / Assign Group / Delete**) profiles.
-* Choose **Engine** (`Camoucat` / `Chromium`), **OS Target** (`Windows` / `macOS` / `Linux`), and **Core Policy** (`Auto` follows active core with Smart UA Sync; `Pin` locks an exact core version).
-* Randomize OS-coherent fingerprints or inspect/edit raw JSON; export/import per-profile **Cookies JSON**; trigger one-click **Quick Grid Arrange** (`Auto`, `2×2`, `3×2`, `4×2`).
+* Full-width proportional dark table (soft borderless tinted pills, quiet hoverable ghost row actions, and a balanced single-bar toolbar) for creating, editing, cloning, filtering (by engine, group, tag, search text), and bulk-operating (**Launch / Stop / Assign Proxy / Assign Group / Delete**) profiles.
+* **Host OS Auto-Detection & 3-Mode Inline Proxy Selector:** Creating a profile automatically defaults **OS Target** to the current host OS (`Linux` on Linux, `Windows` on Windows, `macOS` on macOS) and lets you pick **`Direct`**, **`From Proxy Library (N)`**, or **`+ Add New Proxy`** right inside the modal without switching tabs.
+* Choose **Engine** (`Camoucat` / `Chromium`) and **Core Policy** (`Auto` follows active core with Smart UA Sync; `Pin` locks an exact core version); expand the collapsed-by-default **Fingerprint JSON** preview or click **Random Fingerprint**; export/import per-profile **Cookies JSON**; trigger one-click **Quick Grid Arrange** (`Auto`, `2×2`, `3×2`, `4×2`).
 
 ### 2. Proxies & Local Proxy Relay
 * Bulk-import proxies with automatic comment stripping (`#`), strict IPv6 & `:port` validation, and deduplication:
@@ -318,7 +318,8 @@ First-run checklist:
   socks5://username:password@45.77.12.34:1080
   socks5h://[::1]:1080
   ```
-* Concurrent proxy checker (up to 16 in flight) detects exit IP, latency, and local MaxMind `.mmdb` GeoIP, syncing timezone/locale/coordinates into stopped profiles.
+* Concurrent proxy checker (up to 16 in flight) detects exit IP, latency, and local MaxMind `.mmdb` GeoIP, syncing timezone/locale/coordinates/`webrtc:ipv4`/`ipv6` into stopped profiles.
+* **Automatic Pre-Launch GeoIP & Timezone Sync:** Before launching a proxied profile, `Unchecked` proxies (or those missing timezone/exit IP) are automatically checked (bounded `6s` timeout) and synced into the profile's timezone, locale, `Accept-Language`, geolocation, and WebRTC IP. Turn on **Auto-recheck proxy GeoIP/Timezone on every launch** (`auto_sync_geoip_on_launch` in Global Settings, default `false`) for rotating/residential proxies.
 * Reassigning or removing a proxy on a **running** profile hot-swaps the Local Proxy Relay upstream immediately with zero browser restart.
 
 ### 3. Sync & Window Tiler
@@ -343,7 +344,7 @@ First-run checklist:
 
 ### 6. MCP, API & Diagnostics
 * One-click copy for **Stdio** and **Streamable HTTP** MCP configs with masked/toggleable Bearer token.
-* Configure persistent **Global Settings** (auto-update cores, scheduled daily auto-backup + retention count, bind port, default grid geometry, default jitter).
+* Configure persistent **Global Settings** (auto-update cores, auto-recheck proxy GeoIP/Timezone on every launch for rotating proxies, scheduled daily auto-backup + retention count, bind port, default grid geometry, default jitter).
 * Live **Redacted Diagnostics** viewer (filterable by log level and keyword) with one-click **Copy Diagnostics for AI**.
 
 ---
@@ -456,13 +457,13 @@ cargo test
 ```
 
 * **Zero compiler / Clippy warnings** across all targets (`lib`, `bin`, `tests`).
-* **139 offline unit & integration tests on Linux** (`138` lib + `1` bin; cross-platform Windows CI verified) covering:
+* **149 offline unit & integration tests on Linux** (`148` lib + `1` bin; cross-platform Windows CI verified) covering:
   * SQLite migrations (`PRAGMA user_version`), foreign keys, `VACUUM INTO` hot snapshots, and atomic `Database::apply_full_restore_tx` rollback on mid-restore FK failure.
   * Local Proxy Relay HTTP CONNECT, HTTPS upstream TLS (`rustls` + `webpki-roots`), SOCKS5 RFC 1929 auth, live upstream hot-swap, `MAX_ACTIVE_CONNECTIONS=256`, pre-tunnel `tokio::select!` shutdown cancellation, anti-slowloris `timeout_at` deadlines, and special-character / bracketed IPv6 (`[::1]:8081:u:p@ss`) proxy parsing over mock loopback TCP servers.
-  * Strict `validate_profile_fingerprint` (engine/OS coherence + `GeoLocation`/screen/`DPR`/`CPU`/`color_depth` bounds), `CAMOU_PREFS_*` `i32` bounds, UTF-8 boundary chunking (`<= 2048` bytes), per-profile Linux `FONTCONFIG_FILE`, plain Chromium `--accept-lang`, dual WebRTC switches, launch-time & core-activation **Smart UA Sync** (`DEFAULT_CHROMIUM_MAJOR = 150`, `MACOS_HW_CONCURRENCY_POOL >= 8`), partial GeoIP/`webrtc:ipv4`/`ipv6` sync & cleanup, and CLI flag-injection guards (both launch-time and persisted Chromium `extra_args`).
+  * Strict `validate_profile_fingerprint` (engine/OS coherence + `GeoLocation`/screen/`DPR`/`CPU`/`color_depth` bounds), `CAMOU_PREFS_*` `i32` bounds, UTF-8 boundary chunking (`<= 2048` bytes), per-profile Linux `FONTCONFIG_FILE`, plain Chromium `--accept-lang`, dual WebRTC switches, launch-time & core-activation **Smart UA Sync** (`DEFAULT_CHROMIUM_MAJOR = 150`, `MACOS_HW_CONCURRENCY_POOL >= 8`), automatic pre-launch GeoIP/timezone sync (`sync_proxy_geo_before_launch` + `auto_sync_geoip_on_launch`) & partial GeoIP/`webrtc:ipv4`/`ipv6` cleanup, and CLI flag-injection guards (both launch-time and persisted Chromium `extra_args`).
   * Argon2id + AES-256-GCM `.cfbak` roundtrip, AAD tamper detection, Zip Slip & chained-symlink tar traversal rejection, Merge `validate_safe_profile_id` + 5-field proxy matching, decompression zip-bomb caps (`16 MiB` metadata, `100k` entries, `4 GiB` extracted), strict Full Restore profile path containment, cache pruning, and host-core preservation.
   * Core installer concurrency lock (`409 Conflict`), `60s` streaming chunk read timeout, `.tmp`/corrupt `.download` cleanup, bounded `core_tasks` (64), deterministic semver discovery, HTTP `416` stale `.download` recovery, Stealth CDP (`Runtime.enable` block) & W3C WebDriver BiDi (`session.end` restart, immediate backlog cancellation, serialized lifecycle, live slave pruning & auto-stop via `on_profile_stopped`) sync transports.
-  * Win32 Job Objects, race-safe exit watcher + diagnostics dead-relay cleanup, Camoucat Wayland `--name` + `MOZ_APP_REMOTINGNAME`, KDE KWin `MaximizeArea` grid projection, Win32 window candidate ranking & monitor enumeration, expanded IPv6 loopback Host/Origin + MCP `MAX_MCP_BATCH_SIZE=64` & JSON-RPC `-32700`/`-32600` validation, Windows verbatim path normalization, GUI ghost-selection pruning / visible-filtered bulk scoping / `bulk_busy` guards, and embedded Noto Sans TTF `cmap` glyph coverage across all `src/gui/*.rs`.
+  * Win32 Job Objects, race-safe exit watcher + diagnostics dead-relay cleanup, Camoucat Wayland `--name` + `MOZ_APP_REMOTINGNAME`, KDE KWin `MaximizeArea` grid projection, Win32 window candidate ranking & monitor enumeration, expanded IPv6 loopback Host/Origin + MCP `MAX_MCP_BATCH_SIZE=64` & JSON-RPC `-32700`/`-32600` validation, Windows verbatim path normalization, full-width proportional GUI tables / host-OS Create Profile default / inline proxy creation / ghost-selection pruning / visible-filtered bulk scoping / `bulk_busy` guards, and embedded Noto Sans TTF `cmap` glyph coverage across all `src/gui/*.rs`.
 * **Tagged Release Automation:** Pushing a `v*` tag builds and publishes `camoufox-manager-linux-x86_64` and `camoufox-manager-windows-x86_64.exe` with verified PE version metadata and SHA-256 checksums.
 
 ---

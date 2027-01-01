@@ -29,9 +29,9 @@ use crate::synchronizer;
 use crate::window_tiler;
 
 use theme::{
-    ToastItem, ToastKind, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIGO, BG_CARD, BG_CYAN_SOFT,
-    BG_EMERALD_SOFT, BG_INDIGO_SOFT, BG_PANEL, BG_SLATE_SOFT, BG_WINDOW, STROKE_SUBTLE, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    ToastItem, ToastKind, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIGO, BG_CYAN_SOFT,
+    BG_EMERALD_SOFT, BG_INDIGO_SOFT, BG_PANEL, BG_WINDOW, STROKE_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 
 const BG_POLL_INTERVAL: Duration = Duration::from_millis(2500);
@@ -48,32 +48,26 @@ pub enum NavView {
 }
 
 impl NavView {
-    fn title_and_subtitle(self) -> (&'static str, &'static str) {
+    pub fn from_cli_arg(arg: &str) -> Option<Self> {
+        match arg.trim().to_ascii_lowercase().as_str() {
+            "profiles" | "profile" | "hoso" => Some(Self::Profiles),
+            "proxies" | "proxy" => Some(Self::Proxies),
+            "sync" | "tiler" | "sync-tiler" | "sync_tiler" => Some(Self::SyncTiler),
+            "cores" | "core" | "browsers" => Some(Self::Cores),
+            "backup" | "backups" | "restore" => Some(Self::Backup),
+            "settings" | "setting" | "mcp" | "diag" | "diagnostics" => Some(Self::McpDiag),
+            _ => None,
+        }
+    }
+
+    fn page_title(self) -> &'static str {
         match self {
-            Self::Profiles => (
-                "Quản lý Profiles",
-                "Dual-Engine Camoucat (Firefox) & fingerprint-chromium · Local Proxy Relay",
-            ),
-            Self::Proxies => (
-                "Quản lý Proxies & GeoIP Checker",
-                "HTTP / HTTPS / SOCKS5 có xác thực tự động qua Local Proxy Relay",
-            ),
-            Self::SyncTiler => (
-                "Sync & Xếp lưới GPM",
-                "Tự sắp xếp cửa sổ đa màn hình & Đồng bộ thao tác Master -> Slaves kèm Random Jitter",
-            ),
-            Self::Cores => (
-                "Quản lý Browser Cores",
-                "Camoucat (Firefox) & fingerprint-chromium · SHA-256 & Smart UA Sync",
-            ),
-            Self::Backup => (
-                "Backup & Restore",
-                "SQLite VACUUM INTO · Bỏ qua Cache · AES-256-GCM (.cfbak) & Cross-OS Cookies",
-            ),
-            Self::McpDiag => (
-                "MCP, API & Diagnostics",
-                "Cấu hình Antigravity / Codex / Claude Code, Cài đặt hệ thống & Nhật ký chẩn đoán AI",
-            ),
+            Self::Profiles => "Hồ sơ",
+            Self::Proxies => "Proxy",
+            Self::SyncTiler => "Đồng bộ & Xếp cửa sổ",
+            Self::Cores => "Trình duyệt",
+            Self::Backup => "Sao lưu",
+            Self::McpDiag => "Cài đặt",
         }
     }
 }
@@ -100,6 +94,7 @@ pub enum GuiEvent {
         result: Result<ProfileView, String>,
         launch_after: bool,
         enable_debug: bool,
+        refresh_proxies: bool,
     },
     ProfileLaunched(String, Result<LaunchResult, String>),
     ProfileStopped(String, Result<bool, String>),
@@ -184,6 +179,7 @@ impl CamoufoxApp {
         rt: tokio::runtime::Handle,
         port: u16,
         startup_warning: Option<String>,
+        initial_tab: Option<NavView>,
     ) -> Self {
         theme::apply_dark_slate_theme(&cc.egui_ctx);
 
@@ -204,6 +200,7 @@ impl CamoufoxApp {
         let host_de = window_tiler::platform_tiler().desktop_environment();
         let initial_settings = state.db.get_app_settings().unwrap_or_default();
         let (tx, rx) = mpsc::channel();
+        let active_view = initial_tab.unwrap_or(NavView::Profiles);
 
         let mut app = Self {
             state,
@@ -213,7 +210,7 @@ impl CamoufoxApp {
             rx,
             logo_texture,
             host_de,
-            active_view: NavView::Profiles,
+            active_view,
             toasts: Vec::new(),
             next_toast_id: 1,
             profiles: Vec::new(),
@@ -265,6 +262,10 @@ impl CamoufoxApp {
         app.spawn_refresh_cores(&cc.egui_ctx);
         app.spawn_refresh_sync_status(&cc.egui_ctx);
         app.spawn_refresh_monitors(&cc.egui_ctx);
+        if app.active_view != NavView::Profiles {
+            let v = app.active_view;
+            app.spawn_refresh_view(&cc.egui_ctx, v);
+        }
 
         app
     }
@@ -703,6 +704,7 @@ impl CamoufoxApp {
                     result,
                     launch_after,
                     enable_debug,
+                    refresh_proxies,
                 } => match result {
                     Ok(view) => {
                         let id = view.profile.id.clone();
@@ -715,6 +717,9 @@ impl CamoufoxApp {
                         self.profiles_ui.editor = None;
                         self.push_toast(ToastKind::Success, format!("Đã lưu profile \"{name}\"."));
                         self.spawn_refresh_profiles(ctx);
+                        if refresh_proxies {
+                            self.spawn_refresh_proxies(ctx);
+                        }
                         if launch_after {
                             self.spawn_launch_profile(ctx, id, enable_debug);
                         }
@@ -1040,61 +1045,64 @@ impl CamoufoxApp {
             .is_some_and(|c| c.camoucat.update_available || c.chromium.update_available);
 
         egui::SidePanel::left("camoufox_sidebar")
-            .exact_width(210.0)
+            .exact_width(204.0)
             .resizable(false)
             .frame(
                 Frame::NONE
                     .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
-                    .inner_margin(Margin::same(10)),
+                    .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| {
+                // Crisp 1px right divider line along sidebar edge
+                let panel_rect = ui.max_rect().expand2(Vec2::new(12.0, 16.0));
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(panel_rect.right(), panel_rect.top()),
+                        egui::pos2(panel_rect.right(), panel_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, STROKE_SUBTLE),
+                );
+
                 // Brand Header
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     if let Some(tex) = &self.logo_texture {
                         ui.add(
                             egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::splat(36.0))
-                                .corner_radius(CornerRadius::same(9)),
+                                .fit_to_exact_size(Vec2::splat(32.0))
+                                .corner_radius(CornerRadius::same(8)),
                         );
                     }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(theme::bold_text("Camoufox Manager", 14.5, TEXT_PRIMARY));
+                        ui.label(theme::bold_text("Camoufox", 14.5, TEXT_PRIMARY));
                         ui.label(
-                            RichText::new("Dual-Engine · Rust Native")
-                                .size(11.0)
-                                .color(ACCENT_CYAN),
+                            RichText::new("Browser Manager")
+                                .size(10.5)
+                                .color(TEXT_MUTED),
                         );
                     });
                 });
 
-                ui.add_space(14.0);
-                theme::section_divider(ui);
+                ui.add_space(18.0);
 
-                // Navigation Buttons
+                // Friendly Everyday Vietnamese Navigation
                 let nav_items: &[(NavView, &str)] = &[
-                    (NavView::Profiles, "Profiles"),
-                    (NavView::Proxies, "Proxies"),
-                    (NavView::SyncTiler, "Sync & Tiler"),
-                    (NavView::Cores, "Browser Cores"),
-                    (NavView::Backup, "Backup & Restore"),
-                    (NavView::McpDiag, "MCP, API & Diagnostics"),
+                    (NavView::Profiles, "Hồ sơ"),
+                    (NavView::Proxies, "Proxy"),
+                    (NavView::SyncTiler, "Đồng bộ"),
+                    (NavView::Cores, "Trình duyệt"),
+                    (NavView::Backup, "Sao lưu"),
+                    (NavView::McpDiag, "Cài đặt"),
                 ];
 
-                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for &(view, label) in nav_items {
                     let is_active = self.active_view == view;
                     let fill = if is_active {
                         BG_INDIGO_SOFT
                     } else {
                         Color32::TRANSPARENT
-                    };
-                    let stroke = if is_active {
-                        Stroke::new(1.0_f32, ACCENT_INDIGO.linear_multiply(0.6))
-                    } else {
-                        Stroke::NONE
                     };
                     let text_col = if is_active {
                         TEXT_PRIMARY
@@ -1104,59 +1112,45 @@ impl CamoufoxApp {
 
                     let row_resp = Frame::NONE
                         .fill(fill)
-                        .stroke(stroke)
+                        .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 8))
+                        .inner_margin(Margin::symmetric(12, 9))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(theme::bold_text(label, 12.8, text_col));
+                                ui.label(theme::bold_text(label, 13.0, text_col));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| match view {
                                         NavView::Profiles => {
-                                            theme::pill_badge(
-                                                ui,
-                                                &format!("{running_count}/{total_profiles}"),
+                                            ui.label(theme::mono_text(
+                                                format!("{running_count}/{total_profiles}"),
+                                                11.0,
                                                 if running_count > 0 {
                                                     ACCENT_EMERALD
                                                 } else {
-                                                    TEXT_SECONDARY
+                                                    TEXT_MUTED
                                                 },
-                                                if running_count > 0 {
-                                                    BG_EMERALD_SOFT
-                                                } else {
-                                                    BG_SLATE_SOFT
-                                                },
-                                            );
+                                            ));
                                         }
                                         NavView::Proxies => {
-                                            theme::pill_badge(
+                                            ui.label(theme::mono_text(
+                                                total_proxies.to_string(),
+                                                11.0,
+                                                TEXT_MUTED,
+                                            ));
+                                        }
+                                        NavView::SyncTiler if sync_active => {
+                                            theme::dot_pill_badge(
                                                 ui,
-                                                &total_proxies.to_string(),
-                                                TEXT_SECONDARY,
-                                                BG_SLATE_SOFT,
+                                                "Đang chạy",
+                                                ACCENT_EMERALD,
+                                                ACCENT_EMERALD,
+                                                BG_EMERALD_SOFT,
                                             );
                                         }
-                                        NavView::SyncTiler => {
-                                            if sync_active {
-                                                theme::pill_badge(
-                                                    ui,
-                                                    "Active",
-                                                    ACCENT_EMERALD,
-                                                    BG_EMERALD_SOFT,
-                                                );
-                                            } else {
-                                                theme::pill_badge(
-                                                    ui,
-                                                    "Idle",
-                                                    TEXT_MUTED,
-                                                    BG_SLATE_SOFT,
-                                                );
-                                            }
-                                        }
                                         NavView::Cores if has_core_update => {
-                                            theme::pill_badge(ui, "New", ACCENT_CYAN, BG_CYAN_SOFT);
+                                            theme::pill_badge(ui, "Mới", ACCENT_CYAN, BG_CYAN_SOFT);
                                         }
                                         _ => {}
                                     },
@@ -1165,13 +1159,21 @@ impl CamoufoxApp {
                         })
                         .response;
 
+                    if is_active {
+                        let bar = egui::Rect::from_min_max(
+                            egui::pos2(row_resp.rect.left() + 1.0, row_resp.rect.top() + 7.0),
+                            egui::pos2(row_resp.rect.left() + 3.5, row_resp.rect.bottom() - 7.0),
+                        );
+                        ui.painter()
+                            .rect_filled(bar, CornerRadius::same(2), ACCENT_INDIGO);
+                    }
+
                     let interact = row_resp.interact(egui::Sense::click());
                     if interact.hovered() && !is_active {
-                        ui.painter().rect_stroke(
+                        ui.painter().rect_filled(
                             row_resp.rect,
                             CornerRadius::same(8),
-                            Stroke::new(1.0_f32, STROKE_SUBTLE),
-                            egui::StrokeKind::Inside,
+                            Color32::from_rgba_unmultiplied(148, 163, 184, 14),
                         );
                     }
                     if interact.clicked() && self.active_view != view {
@@ -1179,67 +1181,45 @@ impl CamoufoxApp {
                     }
                 }
 
-                // Bottom Footer Card
+                // Minimalist Bottom Footer Strip (zero heavy box clutter)
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    Frame::NONE
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, STROKE_SUBTLE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 5.0;
-                                ui.horizontal(|ui| {
-                                    let (dot_r, _) = ui.allocate_exact_size(
-                                        Vec2::splat(8.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter()
-                                        .circle_filled(dot_r.center(), 3.6, ACCENT_EMERALD);
-                                    ui.label(theme::bold_text(
-                                        format!("Local API :{}", self.port),
-                                        12.0,
-                                        TEXT_PRIMARY,
-                                    ));
-                                });
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    let web_url = format!("http://127.0.0.1:{}", self.port);
+                    if ui
+                        .add(
+                            egui::Button::new(theme::bold_text("Mở bản Web ->", 11.5, ACCENT_CYAN))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        )
+                        .on_hover_text(&web_url)
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(web_url));
+                    }
 
-                                ui.label(theme::mono_text(
-                                    format!("{} · {}", std::env::consts::OS, self.host_de),
-                                    11.0,
-                                    TEXT_MUTED,
-                                ));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_r.center(), 3.0, ACCENT_EMERALD);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Cổng {} · {}", self.port, self.host_de))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    });
 
-                                ui.add_space(2.0);
-                                let web_url = format!("http://127.0.0.1:{}", self.port);
-                                if ui
-                                    .add_sized(
-                                        Vec2::new(ui.available_width(), 28.0),
-                                        egui::Button::new(theme::bold_text(
-                                            "Mở Web UI",
-                                            12.0,
-                                            ACCENT_CYAN,
-                                        ))
-                                        .fill(BG_CYAN_SOFT)
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            ACCENT_CYAN.linear_multiply(0.4),
-                                        ))
-                                        .corner_radius(CornerRadius::same(7)),
-                                    )
-                                    .on_hover_text(&web_url)
-                                    .clicked()
-                                {
-                                    ctx.open_url(egui::OpenUrl::new_tab(web_url));
-                                }
-                            });
-                        });
+                    theme::section_divider(ui);
                 });
             });
     }
 
     fn render_topbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let (title, subtitle) = self.active_view.title_and_subtitle();
+        let title = self.active_view.page_title();
         let running_count = self.profiles.iter().filter(|p| p.running).count();
         let total_profiles = self.profiles.len();
         let live_proxies = self
@@ -1248,24 +1228,70 @@ impl CamoufoxApp {
             .filter(|px| px.status == ProxyStatus::Live)
             .count();
 
-        // Row 1: Title/Subtitle (left) + primary action buttons (right)
+        // Single clean minimalist 48px header row with contextual primary action
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(theme::bold_text(title, 19.0, TEXT_PRIMARY));
-                ui.label(theme::muted_text(subtitle, 11.5));
-            });
+            ui.set_min_height(34.0);
+            ui.label(theme::bold_text(title, 19.0, TEXT_PRIMARY));
+
+            if self.active_view == NavView::Profiles {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{total_profiles} hồ sơ · {running_count} đang mở · {live_proxies} proxy sống"
+                    ))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+                );
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                if self.active_view == NavView::Profiles
-                    && theme::primary_button(ui, "+ Tạo Profile").clicked()
-                {
-                    self.open_create_profile_modal();
+                match self.active_view {
+                    NavView::Profiles => {
+                        if theme::primary_button(ui, "+ Tạo hồ sơ").clicked() {
+                            self.open_create_profile_modal();
+                        }
+                    }
+                    NavView::Proxies => {
+                        let drawer_lbl = if self.proxies_ui.show_add_drawer {
+                            "Ẩn ô thêm"
+                        } else {
+                            "+ Thêm Proxy"
+                        };
+                        if theme::primary_button(ui, drawer_lbl).clicked() {
+                            self.proxies_ui.show_add_drawer = !self.proxies_ui.show_add_drawer;
+                            self.proxies_ui.add_drawer_initialized = true;
+                        }
+                        let checking = self.checking_proxies;
+                        ui.add_enabled_ui(!checking && !self.proxies.is_empty(), |ui| {
+                            let lbl = if checking {
+                                "Đang kiểm tra..."
+                            } else {
+                                "Kiểm tra tất cả"
+                            };
+                            if theme::secondary_button(ui, lbl).clicked() {
+                                self.spawn_check_proxies(ctx, Vec::new());
+                            }
+                        });
+                    }
+                    NavView::Cores => {
+                        let checking = self.checking_cores;
+                        ui.add_enabled_ui(!checking, |ui| {
+                            let lbl = if checking {
+                                "Đang kiểm tra..."
+                            } else {
+                                "Kiểm tra cập nhật"
+                            };
+                            if theme::primary_button(ui, lbl).clicked() {
+                                self.spawn_check_remote_cores(ctx);
+                            }
+                        });
+                    }
+                    NavView::SyncTiler | NavView::Backup | NavView::McpDiag => {}
                 }
 
-                if theme::secondary_button(ui, "Làm mới").clicked() {
+                if theme::ghost_button(ui, "Làm mới").clicked() {
                     let view = self.active_view;
                     self.spawn_refresh_view(ctx, view);
                 }
@@ -1273,21 +1299,6 @@ impl CamoufoxApp {
         });
 
         ui.add_space(6.0);
-
-        // Row 2: Left-to-right stat chips (never overlaps subtitle or reverses RTL)
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-            theme::stat_chip(ui, "Đang chạy:", &running_count.to_string(), ACCENT_EMERALD);
-            theme::stat_chip(
-                ui,
-                "Tổng Profiles:",
-                &total_profiles.to_string(),
-                ACCENT_CYAN,
-            );
-            theme::stat_chip(ui, "Proxy Live:", &live_proxies.to_string(), ACCENT_INDIGO);
-        });
-
-        ui.add_space(4.0);
         theme::section_divider(ui);
     }
 }
@@ -1301,13 +1312,47 @@ impl eframe::App for CamoufoxApp {
             self.close_view_modals();
         }
 
+        // Keyboard shortcuts: Ctrl+1..6 switch tabs, Ctrl+N opens Create Profile modal
+        if !ctx.wants_keyboard_input() {
+            let shortcut_action = ctx.input(|i| {
+                if !i.modifiers.command {
+                    return None;
+                }
+                if i.key_pressed(egui::Key::Num1) {
+                    Some(Some(NavView::Profiles))
+                } else if i.key_pressed(egui::Key::Num2) {
+                    Some(Some(NavView::Proxies))
+                } else if i.key_pressed(egui::Key::Num3) {
+                    Some(Some(NavView::SyncTiler))
+                } else if i.key_pressed(egui::Key::Num4) {
+                    Some(Some(NavView::Cores))
+                } else if i.key_pressed(egui::Key::Num5) {
+                    Some(Some(NavView::Backup))
+                } else if i.key_pressed(egui::Key::Num6) {
+                    Some(Some(NavView::McpDiag))
+                } else if i.key_pressed(egui::Key::N) {
+                    Some(None)
+                } else {
+                    None
+                }
+            });
+            match shortcut_action {
+                Some(Some(view)) => self.switch_view(ctx, view),
+                Some(None) if !self.has_busy_modal() && self.profiles_ui.editor.is_none() => {
+                    self.switch_view(ctx, NavView::Profiles);
+                    self.open_create_profile_modal();
+                }
+                _ => {}
+            }
+        }
+
         self.render_sidebar(ctx);
 
         egui::CentralPanel::default()
             .frame(
                 Frame::NONE
                     .fill(BG_WINDOW)
-                    .inner_margin(Margin::symmetric(12, 10)),
+                    .inner_margin(Margin::symmetric(18, 14)),
             )
             .show(ctx, |ui| {
                 self.render_topbar(ctx, ui);
@@ -1333,7 +1378,7 @@ pub fn launch_desktop_gui(
     rt_handle: tokio::runtime::Handle,
     port: u16,
 ) -> AppResult<()> {
-    launch_desktop_gui_with_warning(state, rt_handle, port, None)
+    launch_desktop_gui_with_options(state, rt_handle, port, None, None)
 }
 
 /// Launch the Native Desktop GUI with an optional startup warning toast (e.g. automatic port fallback).
@@ -1343,13 +1388,24 @@ pub fn launch_desktop_gui_with_warning(
     port: u16,
     startup_warning: Option<String>,
 ) -> AppResult<()> {
+    launch_desktop_gui_with_options(state, rt_handle, port, startup_warning, None)
+}
+
+/// Launch the Native Desktop GUI with optional startup warning toast and initial tab selection.
+pub fn launch_desktop_gui_with_options(
+    state: Arc<AppState>,
+    rt_handle: tokio::runtime::Handle,
+    port: u16,
+    startup_warning: Option<String>,
+    initial_tab: Option<NavView>,
+) -> AppResult<()> {
     let icon = theme::load_window_icon()?;
 
     let viewport = egui::ViewportBuilder::default()
         .with_icon(Arc::new(icon))
         .with_app_id("camoufox-manager")
-        .with_title("Camoufox Manager — Dual-Engine Antidetect")
-        .with_inner_size([1340.0, 720.0])
+        .with_title("Camoufox Manager")
+        .with_inner_size([1340.0, 760.0])
         .with_min_inner_size([1000.0, 620.0]);
 
     // Avoid Mesa EGL eglSwapBuffers VSync deadlock on Linux Wayland compositors (e.g., KDE KWin);
@@ -1364,7 +1420,7 @@ pub fn launch_desktop_gui_with_warning(
     };
 
     eframe::run_native(
-        "Camoufox Manager — Dual-Engine Antidetect",
+        "Camoufox Manager",
         options,
         Box::new(move |cc| {
             Ok(Box::new(CamoufoxApp::new(
@@ -1373,6 +1429,7 @@ pub fn launch_desktop_gui_with_warning(
                 rt_handle,
                 port,
                 startup_warning,
+                initial_tab,
             )))
         }),
     )
@@ -1725,5 +1782,17 @@ mod tests {
         );
         assert!(profiles_ui.editor.is_none());
         assert!(backup_ui.restore_modal.is_none());
+    }
+
+    #[test]
+    fn nav_view_from_cli_arg_parses_all_six_tabs() {
+        assert_eq!(NavView::from_cli_arg("profiles"), Some(NavView::Profiles));
+        assert_eq!(NavView::from_cli_arg("PROXIES"), Some(NavView::Proxies));
+        assert_eq!(NavView::from_cli_arg("sync"), Some(NavView::SyncTiler));
+        assert_eq!(NavView::from_cli_arg("cores"), Some(NavView::Cores));
+        assert_eq!(NavView::from_cli_arg("backup"), Some(NavView::Backup));
+        assert_eq!(NavView::from_cli_arg("settings"), Some(NavView::McpDiag));
+        assert_eq!(NavView::from_cli_arg("mcp"), Some(NavView::McpDiag));
+        assert_eq!(NavView::from_cli_arg("unknown"), None);
     }
 }

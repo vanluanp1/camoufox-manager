@@ -56,8 +56,8 @@
 
 | Phân hệ | Khả năng cốt lõi |
 | :--- | :--- |
-| **Native Desktop GUI + Web UI** | Giao diện Dark Slate bằng `eframe`/`egui`, nhúng sẵn font tiếng Việt **Noto Sans** (không lỗi dấu hay ký tự vuông `□`), đi kèm Web UI tại `http://127.0.0.1:8765` (tự động chọn cổng dự phòng `8766..8785` nếu cổng `8765` đang bận ở chế độ GUI). |
-| **Dual-Engine Isolation** | Quản lý song song **Camoucat** (nhân Firefox/Camoufox với `CAMOU_CONFIG_1..N` / `CAMOU_PREFS_1..N` cắt khối ≤ 2048 bytes, cô lập font HĐH bằng `FONTCONFIG_FILE` riêng trên Linux, đồng bộ `Intl` & `webrtc:ipv4`/`ipv6`) và **`adryfish/fingerprint-chromium`** (cờ C++ `--fingerprint*` + `--fingerprint-memory`, `--accept-lang` chuẩn BCP-47, cờ kép WebRTC cho Chromium 132–150+ và biến `LANG`/`LC_ALL` trên Linux), đồng bộ tự động UA/Client Hints theo đúng phiên bản nhân khi mở, đã kiểm thử **139 unit & integration tests** offline trên Linux (`138` lib + `1` bin). |
+| **Native Desktop GUI + Web UI** | Giao diện Dark Slate tối giản phong cách Linear/Dolphin bằng `eframe`/`egui` (bảng Profiles & Proxies rộng 100% theo tỷ lệ, pill màu dịu không viền dày, nút hành động ghost gọn gàng), nhúng sẵn font tiếng Việt **Noto Sans** (không lỗi dấu hay ký tự vuông `□`), đi kèm Web UI tại `http://127.0.0.1:8765` (tự động chọn cổng dự phòng `8766..8785` nếu cổng `8765` đang bận ở chế độ GUI). |
+| **Dual-Engine Isolation** | Quản lý song song **Camoucat** (nhân Firefox/Camoufox với `CAMOU_CONFIG_1..N` / `CAMOU_PREFS_1..N` cắt khối ≤ 2048 bytes, cô lập font HĐH bằng `FONTCONFIG_FILE` riêng trên Linux, đồng bộ `Intl` & `webrtc:ipv4`/`ipv6`) và **`adryfish/fingerprint-chromium`** (cờ C++ `--fingerprint*` + `--fingerprint-memory`, `--accept-lang` chuẩn BCP-47, cờ kép WebRTC cho Chromium 132–150+ và biến `LANG`/`LC_ALL` trên Linux), tự động đồng bộ UA/Client Hints và GeoIP/Timezone proxy ngay trước khi mở, đã kiểm thử **149 unit & integration tests** offline trên Linux (`148` lib + `1` bin). |
 | **Built-in Local Proxy Relay** | Tự khởi chạy relay loopback riêng `127.0.0.1:<port>` cho từng profile đang mở, xử lý xác thực `user:pass` cho HTTP CONNECT & SOCKS5 (RFC 1929) **không hiện popup đăng nhập**, **không lộ mật khẩu trong dòng lệnh/prefs**, hỗ trợ **đổi proxy nóng (Hot-Swap)** không cần tắt trình duyệt và chống rò rỉ DNS/WebRTC. |
 | **Window Tiler & Action Synchronizer** | Xếp lưới cửa sổ đa màn hình (`Auto`, `2×2`, `3×2`, `4×2` hoặc tùy chỉnh cột/hàng/gap) trên **Windows (Win32)** và **Linux (Hyprland / KDE Plasma / Sway / X11)**. Đồng bộ thao tác **Master → Slaves** theo cơ chế **Opt-in Debug Port**, không bao giờ gọi `Runtime.enable` trên Chromium slave, dùng chuẩn W3C **WebDriver BiDi** cho Camoucat, kèm **Random Jitter**. |
 | **Core Auto-Update & Smart UA Sync** | Tự động kiểm tra bản mới từ GitHub Releases (dùng `ETag` tiết kiệm quota, hỗ trợ `GITHUB_TOKEN`), tải tiếp nối (`HTTP Range`), kiểm tra **SHA-256**, giải nén và hoán đổi thư mục theo phiên bản (an toàn trên Windows). Khi kích hoạt nhân mới, **Smart UA Sync** chỉ cập nhật số phiên bản trình duyệt cho các profile `Auto` mà giữ nguyên phần cứng. |
@@ -180,7 +180,8 @@ Khi mở ứng dụng lần đầu, làm theo **3 bước khởi động nhanh**
 
 ### 3.1. Quản lý Profiles
 * **Engine:** Chọn `Camoucat` (Firefox) hoặc `Chromium` (`fingerprint-chromium`).
-* **HĐH giả lập (`OS Target`):** `Windows`, `macOS`, hoặc `Linux` — tự đồng bộ User-Agent, `navigator.platform`, WebGL, font, độ phân giải.
+* **Tự động nhận diện HĐH nền (`OS Target`):** Khi tạo profile mới, ứng dụng tự chọn mặc định theo HĐH đang chạy (`Linux` trên Linux, `Windows` trên Windows, `macOS` trên macOS) và vẫn cho phép đổi tự do — tự đồng bộ User-Agent, `navigator.platform`, WebGL, font, độ phân giải.
+* **Chọn / Nhập Proxy 3 chế độ ngay trong modal:** Chuyển nhanh giữa **`Direct`**, **`Từ kho Proxy (N)`**, hoặc **`+ Nhập Proxy mới`** (dán trực tiếp `host:port:user:pass` / `socks5://...` để vừa thêm vào kho vừa gán ngay cho profile); phần **Fingerprint JSON** được thu gọn mặc định cho gọn gàng.
 * **Chính sách nhân (`Core Policy`):** `Auto` (theo bản Active mới nhất + Smart UA Sync) hoặc `Pin` (cố định phiên bản).
 * **Chế độ Debug (`enable_debug`):** Mặc định **TẮT** (ADR-0002), chỉ bật khi cần cho **Action Synchronizer** hoặc tự động hóa.
 * **Thao tác hàng loạt & Cookies:** Hỗ trợ Mở / Đóng / Gán Proxy / Gán Nhóm / Xóa hàng loạt, Import/Export Cookies JSON và thanh Xếp lưới nhanh (`Auto`, `2×2`, `3×2`, `4×2`).
@@ -188,7 +189,8 @@ Khi mở ứng dụng lần đầu, làm theo **3 bước khởi động nhanh**
 
 ### 3.2. Quản lý Proxies & Local Proxy Relay
 * Hỗ trợ nhập đơn lẻ hoặc dán nhiều dòng (`host:port`, `host:port:user:pass`, `user:pass@host:port`, `http://...`, `https://...`, `socks5://...`, IPv6 `[::1]:1080`), tự bỏ dòng trống/comment `#` và lọc trùng.
-* Kiểm tra đồng thời tới 16 proxy, tự đồng bộ múi giờ & tọa độ GeoIP sang các profile đang dừng.
+* Kiểm tra đồng thời tới 16 proxy, tự đồng bộ múi giờ, ngôn ngữ, tọa độ GeoIP & `webrtc:ipv4`/`ipv6` sang các profile đang dừng.
+* **Tự động Check GeoIP & đồng bộ Timezone trước khi mở profile:** Với proxy mới chưa kiểm tra (`Unchecked`) hoặc thiếu múi giờ/Exit IP, ứng dụng luôn tự check nhanh (timeout `6s`, không treo khi proxy lỗi) và đồng bộ `timezone`, `locale`, `Accept-Language`, `geolocation`, `webrtc:ipv4`/`ipv6` ngay trước khi mở trình duyệt. Bật thêm tùy chọn **Tự check lại GeoIP/Timezone proxy mỗi lần mở** (`auto_sync_geoip_on_launch` trong Cài đặt chung, mặc định tắt) nếu dùng proxy xoay/residential.
 * Đổi hoặc gỡ proxy của profile **đang chạy** sẽ hot-swap trực tiếp trên Local Proxy Relay mà không cần khởi động lại trình duyệt.
 
 ### 3.3. Sync & Xếp lưới cửa sổ (Window Tiler & Action Synchronizer)

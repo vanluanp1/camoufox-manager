@@ -1247,8 +1247,10 @@ mod tests {
         assert_eq!(preview_fp.os, OsTarget::Macos);
         assert!(state.db.list_profiles(None).expect("list").is_empty());
 
-        // 4. PUT /api/settings clamps negative default_click_jitter_px to 0.
+        // 4. PUT /api/settings clamps negative default_click_jitter_px to 0 and preserves
+        //    auto_sync_geoip_on_launch.
         let settings = AppSettings {
+            auto_sync_geoip_on_launch: true,
             default_click_jitter_px: -5,
             ..Default::default()
         };
@@ -1273,5 +1275,13 @@ mod tests {
         )
         .expect("settings");
         assert_eq!(saved.default_click_jitter_px, 0);
+        assert!(saved.auto_sync_geoip_on_launch);
+        assert!(
+            state
+                .db
+                .get_app_settings()
+                .expect("reload settings")
+                .auto_sync_geoip_on_launch
+        );
     }
 }

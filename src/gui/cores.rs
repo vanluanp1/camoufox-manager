@@ -9,8 +9,8 @@ use crate::models::{
 
 use super::theme::{
     self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIGO, ACCENT_ORANGE, ACCENT_ROSE,
-    BG_CYAN_SOFT, BG_EMERALD_SOFT, BG_INDIGO_SOFT, BG_ORANGE_SOFT, BG_ROSE_SOFT, BG_SLATE_SOFT,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_AMBER_SOFT, BG_CYAN_SOFT, BG_EMERALD_SOFT, BG_INDIGO_SOFT, BG_ORANGE_SOFT, BG_ROSE_SOFT,
+    BG_SLATE_SOFT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use super::{CamoufoxApp, GuiEvent};
 
@@ -24,6 +24,8 @@ pub struct CoreDeleteConfirm {
 pub struct CoresViewState {
     pub camoucat_version_input: String,
     pub chromium_version_input: String,
+    pub show_camoucat_manual: bool,
+    pub show_chromium_manual: bool,
     pub camoucat_smart_ua_sync: bool,
     pub chromium_smart_ua_sync: bool,
     pub delete_confirm: Option<CoreDeleteConfirm>,
@@ -34,6 +36,8 @@ impl Default for CoresViewState {
         Self {
             camoucat_version_input: String::new(),
             chromium_version_input: String::new(),
+            show_camoucat_manual: false,
+            show_chromium_manual: false,
             camoucat_smart_ua_sync: true,
             chromium_smart_ua_sync: true,
             delete_confirm: None,
@@ -43,102 +47,83 @@ impl Default for CoresViewState {
 
 impl CamoufoxApp {
     pub fn render_cores_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        // Top Toolbar: Global Auto-Update toggle + Check Updates button
-        theme::card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let mut auto_update = self.settings.auto_update_cores;
-                let saving = self.saving_settings;
-                let toggle_changed = ui
-                    .add_enabled_ui(!saving, |ui| {
-                        ui.checkbox(
-                            &mut auto_update,
-                            "Tự động cập nhật Core (Auto-Update) — giữ nguyên phần cứng nhờ Smart UA Sync",
-                        )
-                        .changed()
-                    })
-                    .inner;
-                if toggle_changed {
-                    let mut updated = self.settings.clone();
-                    updated.auto_update_cores = auto_update;
-                    self.spawn_save_settings(ctx, updated, false);
-                }
+        // Clean slim Auto-Update strip (Kiểm tra cập nhật button lives cleanly in Topbar)
+        egui::Frame::NONE
+            .fill(theme::BG_CARD)
+            .stroke(egui::Stroke::new(1.0_f32, theme::STROKE_SUBTLE))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let mut auto_update = self.settings.auto_update_cores;
+                    let saving = self.saving_settings;
+                    let toggle_changed = ui
+                        .add_enabled_ui(!saving, |ui| {
+                            ui.checkbox(&mut auto_update, "Tự động cập nhật nhân trình duyệt mới")
+                                .changed()
+                        })
+                        .inner;
+                    if toggle_changed {
+                        let mut updated = self.settings.clone();
+                        updated.auto_update_cores = auto_update;
+                        self.spawn_save_settings(ctx, updated, false);
+                    }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let checking = self.checking_cores;
-                    ui.add_enabled_ui(!checking, |ui| {
-                        let lbl = if checking {
-                            "Đang kiểm tra GitHub..."
-                        } else {
-                            "Kiểm tra cập nhật (Check Updates)"
-                        };
-                        if theme::primary_button(ui, lbl).clicked() {
-                            self.spawn_check_remote_cores(ctx);
-                        }
-                    });
+                    if let Some(last_checked) = self
+                        .cores
+                        .as_ref()
+                        .and_then(|c| c.last_checked_at.as_deref())
+                    {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(theme::muted_text(
+                                format!(
+                                    "Kiểm tra gần nhất: {}",
+                                    theme::format_short_datetime(last_checked)
+                                ),
+                                11.5,
+                            ));
+                        });
+                    }
                 });
             });
 
-            if let Some(last_checked) = self
-                .cores
-                .as_ref()
-                .and_then(|c| c.last_checked_at.as_deref())
-            {
-                ui.label(theme::muted_text(
-                    format!(
-                        "Lần kiểm tra gần nhất: {}",
-                        theme::format_short_datetime(last_checked)
-                    ),
-                    11.5,
-                ));
-            }
-        });
-
-        ui.add_space(12.0);
+        ui.add_space(14.0);
 
         let camoucat_status = self.cores.as_ref().map(|c| c.camoucat.clone());
         let chromium_status = self.cores.as_ref().map(|c| c.chromium.clone());
         let camoucat_task = self.active_core_tasks.get(&EngineType::Camoucat).cloned();
         let chromium_task = self.active_core_tasks.get(&EngineType::Chromium).cloned();
 
-        let wide = ui.available_width() >= 900.0;
         egui::ScrollArea::vertical()
             .id_salt("cores_view_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if wide {
-                    ui.columns(2, |cols| {
-                        self.render_engine_core_card(
+                theme::responsive_two_col_mut(
+                    ui,
+                    16.0,
+                    960.0,
+                    0.5,
+                    self,
+                    |app, ui| {
+                        app.render_engine_core_card(
                             ctx,
-                            &mut cols[0],
+                            ui,
                             EngineType::Camoucat,
                             camoucat_status.as_ref(),
                             camoucat_task.as_ref(),
                         );
-                        self.render_engine_core_card(
+                    },
+                    |app, ui| {
+                        app.render_engine_core_card(
                             ctx,
-                            &mut cols[1],
+                            ui,
                             EngineType::Chromium,
                             chromium_status.as_ref(),
                             chromium_task.as_ref(),
                         );
-                    });
-                } else {
-                    self.render_engine_core_card(
-                        ctx,
-                        ui,
-                        EngineType::Camoucat,
-                        camoucat_status.as_ref(),
-                        camoucat_task.as_ref(),
-                    );
-                    ui.add_space(12.0);
-                    self.render_engine_core_card(
-                        ctx,
-                        ui,
-                        EngineType::Chromium,
-                        chromium_status.as_ref(),
-                        chromium_task.as_ref(),
-                    );
-                }
+                    },
+                );
             });
 
         self.render_core_delete_confirm_modal(ctx);
@@ -152,19 +137,9 @@ impl CamoufoxApp {
         status: Option<&EngineCoreStatus>,
         task: Option<&CoreTaskStatus>,
     ) {
-        let (title, subtitle, accent, soft_bg) = match engine {
-            EngineType::Camoucat => (
-                "Camoucat (Firefox)",
-                "Nhân Camoufox / Camoucat chống phát hiện Fingerprint thuần C++",
-                ACCENT_ORANGE,
-                BG_ORANGE_SOFT,
-            ),
-            EngineType::Chromium => (
-                "fingerprint-chromium (Chrome)",
-                "Nhân Chromium (adryfish) hỗ trợ seed fingerprint & Local Proxy Relay",
-                ACCENT_CYAN,
-                BG_CYAN_SOFT,
-            ),
+        let (title, accent, soft_bg) = match engine {
+            EngineType::Camoucat => ("Firefox — Camoucat", ACCENT_ORANGE, BG_ORANGE_SOFT),
+            EngineType::Chromium => ("Chrome — Chromium", ACCENT_CYAN, BG_CYAN_SOFT),
         };
 
         let mut trigger_install: Option<Option<String>> = None;
@@ -179,106 +154,164 @@ impl CamoufoxApp {
         let activating = self.activating_cores.contains(&engine);
 
         theme::card(ui, |ui| {
-            // Header: title + badges on row 1, subtitle cleanly underneath (no RTL overlap)
-            ui.horizontal_wrapped(|ui| {
-                ui.label(theme::bold_text(title, 15.0, accent));
+            // Card Header: Clean Title + Status pill on sub-row if needed (never clips or overlaps!)
+            ui.horizontal(|ui| {
+                ui.label(theme::bold_text(title, 15.5, accent));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(st) = status {
                         if st.update_available {
-                            theme::pill_badge(ui, "Có bản mới", ACCENT_CYAN, BG_CYAN_SOFT);
-                        }
-                        if let Some(active_ver) = &st.active_version {
                             theme::dot_pill_badge(
                                 ui,
-                                active_ver,
+                                "Có bản mới",
+                                ACCENT_AMBER,
+                                ACCENT_AMBER,
+                                BG_AMBER_SOFT,
+                            );
+                        } else if st.active_version.is_some() {
+                            theme::dot_pill_badge(
+                                ui,
+                                "Đã mới nhất",
                                 ACCENT_EMERALD,
                                 ACCENT_EMERALD,
                                 BG_EMERALD_SOFT,
                             );
                         } else {
-                            theme::pill_badge(ui, "Chưa kích hoạt", TEXT_SECONDARY, BG_SLATE_SOFT);
+                            theme::pill_badge(ui, "Chưa cài đặt", TEXT_MUTED, BG_SLATE_SOFT);
                         }
                     }
                 });
             });
-            ui.label(theme::muted_text(subtitle, 12.0));
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // Version summary strip
-            theme::subpanel_frame().show(ui, |ui| {
-                ui.columns(2, |cols| {
-                    cols[0].vertical(|ui| {
-                        ui.label(theme::muted_text("Phiên bản đang dùng (Active)", 11.0));
-                        let active_str = status
-                            .and_then(|s| s.active_version.as_deref())
-                            .unwrap_or("—");
-                        ui.label(theme::mono_text(active_str, 13.0, TEXT_PRIMARY));
+            // Clean Borderless Version Readout (zero nested borders!)
+            let active_ver_opt = status.and_then(|s| s.active_version.as_deref());
+            let remote_info = status.and_then(|s| s.latest_remote.as_ref());
+            let update_avail = status.is_some_and(|s| s.update_available);
+
+            theme::inset_row_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted_text("Đang dùng:", 12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(theme::mono_text(
+                                active_ver_opt.unwrap_or("Chưa cài đặt"),
+                                13.5,
+                                TEXT_PRIMARY,
+                            ))
+                            .truncate(),
+                        );
                     });
-                    cols[1].vertical(|ui| {
-                        ui.label(theme::muted_text("Bản mới nhất trên GitHub", 11.0));
-                        let remote_str = status
-                            .and_then(|s| s.latest_remote.as_ref())
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted_text("Bản mới nhất:", 12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let remote_str = remote_info
                             .map(|r| {
                                 if r.size_bytes > 0 {
-                                    format!("{} ({})", r.version, theme::format_bytes(r.size_bytes))
+                                    format!("{} · {}", r.version, theme::format_bytes(r.size_bytes))
                                 } else {
                                     r.version.clone()
                                 }
                             })
                             .unwrap_or_else(|| "Chưa kiểm tra".to_string());
-                        ui.label(theme::mono_text(remote_str, 13.0, accent));
+                        ui.add(
+                            egui::Label::new(theme::mono_text(remote_str, 12.5, accent)).truncate(),
+                        );
                     });
                 });
             });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // Version input + Install/Update button
-            let ver_input = match engine {
-                EngineType::Camoucat => &mut self.cores_ui.camoucat_version_input,
-                EngineType::Chromium => &mut self.cores_ui.chromium_version_input,
+            // Primary Action Row (hides empty manual version box unless user clicks "Chọn bản khác")
+            let show_manual = match engine {
+                EngineType::Camoucat => &mut self.cores_ui.show_camoucat_manual,
+                EngineType::Chromium => &mut self.cores_ui.show_chromium_manual,
             };
-            ui.horizontal(|ui| {
-                let input_w = (ui.available_width() - 165.0).max(140.0);
-                ui.add(
-                    egui::TextEdit::singleline(ver_input)
-                        .desired_width(input_w)
-                        .hint_text("Phiên bản (để trống = mới nhất)"),
-                );
-                ui.add_enabled_ui(!task_running, |ui| {
-                    let lbl = if task_running {
-                        "Đang cài..."
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                if update_avail || active_ver_opt.is_none() {
+                    let cta = if task_running {
+                        "Đang tải & cài đặt...".to_string()
+                    } else if let Some(r) = remote_info {
+                        format!("Cập nhật lên {}", r.version)
                     } else {
-                        "Cài đặt / Cập nhật"
+                        "Cài bản mới nhất".to_string()
                     };
-                    if theme::primary_button(ui, lbl).clicked() {
-                        let trimmed = ver_input.trim().to_string();
-                        trigger_install = Some(if trimmed.is_empty() {
-                            None
-                        } else {
-                            Some(trimmed)
-                        });
+                    ui.add_enabled_ui(!task_running, |ui| {
+                        if theme::primary_button(ui, &cta).clicked() {
+                            trigger_install = Some(None);
+                        }
+                    });
+                    let toggle_lbl = if *show_manual {
+                        "Ẩn chọn bản"
+                    } else {
+                        "Chọn bản khác"
+                    };
+                    if theme::ghost_button(ui, toggle_lbl).clicked() {
+                        *show_manual = !*show_manual;
                     }
-                });
+                } else {
+                    let toggle_lbl = if *show_manual {
+                        "Ẩn cài đặt thủ công"
+                    } else {
+                        "Cài lại / Chọn bản khác"
+                    };
+                    if theme::secondary_button(ui, toggle_lbl).clicked() {
+                        *show_manual = !*show_manual;
+                    }
+                }
             });
 
-            // Live Progress Bar if task exists
-            if let Some(t) = task {
+            if *show_manual {
                 ui.add_space(8.0);
-                theme::subpanel_frame().show(ui, |ui| {
+                let ver_input = match engine {
+                    EngineType::Camoucat => &mut self.cores_ui.camoucat_version_input,
+                    EngineType::Chromium => &mut self.cores_ui.chromium_version_input,
+                };
+                ui.horizontal(|ui| {
+                    let input_w = (ui.available_width() - 108.0).clamp(110.0, 320.0);
+                    ui.add(
+                        egui::TextEdit::singleline(ver_input)
+                            .desired_width(input_w)
+                            .hint_text("Để trống = bản mới nhất"),
+                    );
+                    ui.add_enabled_ui(!task_running, |ui| {
+                        let lbl = if task_running {
+                            "Đang cài..."
+                        } else {
+                            "Tải & Cài"
+                        };
+                        if theme::primary_button(ui, lbl).clicked() {
+                            let trimmed = ver_input.trim().to_string();
+                            trigger_install = Some((!trimmed.is_empty()).then_some(trimmed));
+                        }
+                    });
+                });
+            }
+
+            // Live Progress Bar when task exists
+            if let Some(t) = task {
+                ui.add_space(10.0);
+                theme::inset_row_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     let state_label = match t.state {
-                        CoreTaskState::Pending => "Đang khởi tạo...",
+                        CoreTaskState::Pending => "Đang chuẩn bị...",
                         CoreTaskState::Downloading => "Đang tải xuống...",
-                        CoreTaskState::Verifying => "Đang xác thực SHA-256...",
+                        CoreTaskState::Verifying => "Đang kiểm tra toàn vẹn...",
                         CoreTaskState::Extracting => "Đang giải nén...",
                         CoreTaskState::Activating => "Đang kích hoạt...",
                         CoreTaskState::Completed => "Hoàn tất!",
-                        CoreTaskState::Failed => "Thất bại",
+                        CoreTaskState::Failed => "Cài đặt thất bại",
                     };
                     ui.horizontal(|ui| {
                         ui.label(theme::bold_text(
-                            format!("{} ({})", state_label, t.version),
+                            format!("{state_label} ({})", t.version),
                             12.0,
                             if t.state == CoreTaskState::Failed {
                                 ACCENT_ROSE
@@ -304,7 +337,7 @@ impl CamoufoxApp {
                         } else {
                             accent
                         })
-                        .desired_height(10.0)
+                        .desired_height(8.0)
                         .animate(task_running);
                     ui.add(bar);
 
@@ -317,15 +350,8 @@ impl CamoufoxApp {
                         _ if t.downloaded_bytes > 0 => theme::format_bytes(t.downloaded_bytes),
                         _ => String::new(),
                     };
-                    let meta_line = if !bytes_txt.is_empty() && !t.message.is_empty() {
-                        format!("{bytes_txt} · {}", t.message)
-                    } else if !t.message.is_empty() {
-                        t.message.clone()
-                    } else {
-                        bytes_txt
-                    };
-                    if !meta_line.is_empty() {
-                        ui.label(theme::mono_text(meta_line, 11.0, TEXT_SECONDARY));
+                    if !bytes_txt.is_empty() {
+                        ui.label(theme::mono_text(bytes_txt, 11.0, TEXT_MUTED));
                     }
                     if let Some(err) = &t.error {
                         ui.add_space(4.0);
@@ -334,148 +360,124 @@ impl CamoufoxApp {
                 });
             }
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
-            // Smart UA Sync checkbox
+            // Friendly Smart UA Sync toggle
             let smart_ua = match engine {
                 EngineType::Camoucat => &mut self.cores_ui.camoucat_smart_ua_sync,
                 EngineType::Chromium => &mut self.cores_ui.chromium_smart_ua_sync,
             };
-            ui.checkbox(
-                smart_ua,
-                "Smart UA Sync — tự động cập nhật UA của các Profile chế độ Auto khi kích hoạt",
-            );
+            ui.checkbox(smart_ua, "Tự nâng User-Agent khi đổi nhân");
             let smart_ua_val = *smart_ua;
 
             ui.add_space(8.0);
+            theme::section_divider(ui);
+
             ui.label(theme::bold_text(
-                "Các phiên bản đã cài đặt",
+                "Các phiên bản đã cài",
                 12.5,
-                TEXT_PRIMARY,
+                TEXT_SECONDARY,
             ));
+            ui.add_space(6.0);
 
-            // Installed versions list
-            theme::subpanel_frame().show(ui, |ui| {
-                let installed = status.map(|s| s.installed.as_slice()).unwrap_or(&[]);
-                if installed.is_empty() {
-                    ui.label(theme::muted_text(
-                        "Chưa có phiên bản nào được cài đặt. Nhấn \"Cài đặt / Cập nhật\" ở trên.",
-                        12.0,
-                    ));
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt(format!("core_versions_scroll_{engine}"))
-                        .max_height(240.0)
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            for item in installed {
-                                egui::Frame::NONE
-                                    .fill(if item.is_active {
-                                        BG_EMERALD_SOFT
-                                    } else {
-                                        Color32::from_rgb(20, 29, 46)
-                                    })
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        if item.is_active {
-                                            ACCENT_EMERALD.linear_multiply(0.5)
-                                        } else {
-                                            theme::STROKE_SUBTLE
-                                        },
-                                    ))
-                                    .corner_radius(egui::CornerRadius::same(7))
-                                    .inner_margin(egui::Margin::symmetric(10, 7))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.label(theme::mono_text(
-                                                        &item.version,
-                                                        13.0,
-                                                        TEXT_PRIMARY,
-                                                    ));
-                                                    if item.is_active {
-                                                        theme::pill_badge(
-                                                            ui,
-                                                            "Active",
-                                                            ACCENT_EMERALD,
-                                                            BG_EMERALD_SOFT,
-                                                        );
-                                                    }
-                                                    if !item.channel.is_empty() {
-                                                        theme::pill_badge(
-                                                            ui,
-                                                            &item.channel,
-                                                            accent,
-                                                            soft_bg,
-                                                        );
-                                                    }
-                                                });
-                                                let meta = format!(
-                                                    "{} · Cài lúc: {}",
-                                                    if item.size_bytes > 0 {
-                                                        theme::format_bytes(item.size_bytes)
-                                                    } else {
-                                                        "System cache".to_string()
-                                                    },
-                                                    theme::format_short_datetime(
-                                                        &item.installed_at
+            let installed = status.map(|s| s.installed.as_slice()).unwrap_or(&[]);
+            if installed.is_empty() {
+                ui.label(theme::muted_text(
+                    "Chưa có phiên bản nào được cài đặt.",
+                    12.0,
+                ));
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt(format!("core_versions_scroll_{engine}"))
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for item in installed {
+                            let row_fill = if item.is_active {
+                                BG_EMERALD_SOFT
+                            } else {
+                                theme::BG_CARD_HOVER
+                            };
+                            egui::Frame::NONE
+                                .fill(row_fill)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Label::new(theme::mono_text(
+                                                &item.version,
+                                                12.5,
+                                                TEXT_PRIMARY,
+                                            ))
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&item.version);
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if item.is_active {
+                                                    theme::pill_badge(
+                                                        ui,
+                                                        "Đang dùng",
+                                                        ACCENT_EMERALD,
+                                                        BG_EMERALD_SOFT,
+                                                    );
+                                                } else {
+                                                    if theme::row_ghost_button(
+                                                        ui,
+                                                        "Xóa",
+                                                        Color32::from_rgb(235, 110, 130),
                                                     )
-                                                );
-                                                ui.label(theme::muted_text(meta, 11.0));
-                                            });
-
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let can_delete = !item.is_active;
-                                                    ui.add_enabled_ui(can_delete, |ui| {
-                                                        let del_resp = theme::compact_button(
+                                                    .clicked()
+                                                    {
+                                                        trigger_remove = Some(item.version.clone());
+                                                    }
+                                                    ui.add_enabled_ui(!activating, |ui| {
+                                                        if theme::compact_button(
                                                             ui,
-                                                            "Xóa",
-                                                            BG_ROSE_SOFT,
-                                                            ACCENT_ROSE,
+                                                            if activating {
+                                                                "..."
+                                                            } else {
+                                                                "Dùng bản này"
+                                                            },
+                                                            BG_INDIGO_SOFT,
+                                                            ACCENT_INDIGO,
                                                         )
-                                                        .on_disabled_hover_text(
-                                                            "Không thể xóa phiên bản đang kích hoạt",
-                                                        );
-                                                        if del_resp.clicked() {
-                                                            trigger_remove =
-                                                                Some(item.version.clone());
+                                                        .clicked()
+                                                        {
+                                                            trigger_activate = Some((
+                                                                item.version.clone(),
+                                                                smart_ua_val,
+                                                            ));
                                                         }
                                                     });
-                                                    if !item.is_active {
-                                                        ui.add_enabled_ui(!activating, |ui| {
-                                                            if theme::compact_button(
-                                                                ui,
-                                                                if activating {
-                                                                    "..."
-                                                                } else {
-                                                                    "Kích hoạt"
-                                                                },
-                                                                BG_INDIGO_SOFT,
-                                                                ACCENT_INDIGO,
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                trigger_activate = Some((
-                                                                    item.version.clone(),
-                                                                    smart_ua_val,
-                                                                ));
-                                                            }
-                                                        });
-                                                    }
-                                                },
-                                            );
-                                        });
+                                                }
+                                            },
+                                        );
                                     });
-                            }
-                        });
-                }
-            });
 
-            let _ = (ACCENT_AMBER, TEXT_MUTED, Vec2::ZERO);
+                                    let size_txt = if item.size_bytes > 0 {
+                                        theme::format_bytes(item.size_bytes)
+                                    } else {
+                                        "Bản hệ thống".to_string()
+                                    };
+                                    ui.label(theme::muted_text(
+                                        format!(
+                                            "{size_txt} · {}",
+                                            theme::format_short_datetime(&item.installed_at)
+                                        ),
+                                        11.0,
+                                    ));
+                                });
+                        }
+                    });
+            }
+
+            let _ = soft_bg;
         });
 
         if let Some(version_opt) = trigger_install {
@@ -540,7 +542,7 @@ impl CamoufoxApp {
         }
     }
 
-    fn spawn_check_remote_cores(&mut self, ctx: &egui::Context) {
+    pub(crate) fn spawn_check_remote_cores(&mut self, ctx: &egui::Context) {
         self.checking_cores = true;
         let state = Arc::clone(&self.state);
         let tx = self.tx.clone();

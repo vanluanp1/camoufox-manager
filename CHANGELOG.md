@@ -8,6 +8,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.1.4] - 2027-01-01
+
+### Added & Redesigned
+* **Obsidian Matte Dark UI v2 Overhaul — Dolphin{anty} / GPM Login Minimalism (`src/gui/*.rs`, `src/main.rs`):**
+  * Eliminated all 9 raw `ui.columns(...)` calls across `src/gui/` (fixing 2-column card overlap on Browser Cores, Sync & Tiler, Backup, and Settings) by introducing strictly clipped `theme::responsive_two_col` / `responsive_two_col_mut` helpers and exact-size galley painting for `dot_pill_badge`, `pill_badge`, and `stat_chip` (immune to RTL blowout and vertical stretch).
+  * Refined Obsidian Matte palette (`#090c12` canvas, `#0d111a` 204px sidebar with minimalist footer strip, `#111622` cards, `#161d2d` borderless inset rows, `#4f6ef7` brand accent), friendly Vietnamese nav (`Hồ sơ`, `Proxy`, `Đồng bộ`, `Trình duyệt`, `Sao lưu`, `Cài đặt`), single-row 48px contextual topbar (zero right-edge clipping across `1000px–4K`), `Ctrl+1..6` / `Ctrl+N` shortcuts, and hidden `--tab <profiles|proxies|sync|cores|backup|settings>` CLI flag.
+  * Replaced shrink-wrapped `egui::Grid` tables in **Profiles** and **Proxies** with **100% full-width proportional tables** (eliminating empty right-side voids, with `ui.new_child` cursor-safe cells and `60px` rows), split **Đồng bộ** into 2 clean GPM sub-tabs (`Xếp cửa sổ (Grid)` with 4 preset cards | `Đồng bộ thao tác (Sync)` 3-step flow), simplified **Trình duyệt** cards with collapsible manual version input, and split **Cài đặt** into 3 clean sub-tabs (`Cài đặt chung` | `Kết nối AI (MCP)` | `Chẩn đoán & Nhật ký`).
+* **Host OS Auto-Detection & 3-Mode Inline Proxy Picker (`src/gui/profiles.rs`, `src/gui/mod.rs`, `web/`):**
+  * Create Profile now automatically detects and defaults `os_target` and initial fingerprint to the host OS (`OsTarget::current_host()` in Native GUI; `state.diagnostics.os` / platform fallback in Web UI) instead of hardcoding Windows.
+  * Added a **3-mode Proxy selector** (`Trực tiếp` | `Chọn từ kho (N)` | `+ Nhập Proxy`) right inside the Create/Edit Profile modal in both Native GUI and Embedded Web UI, supporting inline proxy parsing/creation (`host:port:user:pass`, `http://`, `https://`, `socks5://`) with inline error feedback, rollback/dedup safety, and automatic Profiles + Proxies refresh.
+  * Simplified Create/Edit Profile modal with collapsed **`Tùy chọn nâng cao`** (Tags, Core Pin, Opt-in Debug, Fingerprint JSON Preview + `Random Fingerprint`) so Save/Cancel fit without scrolling.
+* **Automatic Pre-Launch Proxy GeoIP & Timezone Sync (`src/models.rs`, `src/lib.rs`, `src/gui/mcp_diag.rs`, `web/`):**
+  * Added `service::sync_proxy_geo_before_launch` inside `service::launch_profile` (bounded `6s` timeout so unreachable proxies never block launch): newly added `Unchecked` proxies (or proxies missing `timezone`/`exit_ip`) are **always** checked and synced (`timezone`, `locale`, `Accept-Language`, `geolocation`, `webrtc:ipv4`/`ipv6`, persisted to SQLite when changed) immediately before spawning the browser.
+  * Added `AppSettings::auto_sync_geoip_on_launch` (default `false`, backwards-compatible via `#[serde(default)]`) with matching toggles in both the Native Desktop GUI (`src/gui/mcp_diag.rs`) and Embedded Web UI (`web/index.html`, `web/app.js`) so rotating/residential proxies can optionally re-check GeoIP & timezone on every launch (full offline Linux test suite: **149/149 passing** — `148` lib + `1` bin).
+
+---
+
 ## [0.1.3] - 2026-12-28
 
 ### Fixed (Deep Audit Track A — Fingerprint Coherence, Browser Realism & Leak Protection)

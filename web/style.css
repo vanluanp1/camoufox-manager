@@ -1788,6 +1788,31 @@ code {
   background: #080d16;
 }
 
+.segmented-sm .segmented-btn {
+  padding: 4px 9px;
+  font-size: 11.8px;
+}
+
+.fp-details {
+  border-color: var(--border-default);
+}
+
+.fp-summary {
+  padding: 8px 12px;
+  gap: 10px;
+}
+
+.fp-summary-label {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.fp-details[open] .fp-summary {
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 10px;
+}
+
 .file-btn {
   cursor: pointer;
 }

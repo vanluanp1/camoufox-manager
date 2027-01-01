@@ -54,6 +54,7 @@
     settings: {
       auto_update_cores: false,
       auto_backup_enabled: false,
+      auto_sync_geoip_on_launch: false,
       auto_backup_keep: 5,
       default_grid_cols: 2,
       default_grid_rows: 2,
@@ -93,6 +94,7 @@
     importingCookies: false,
     restoringBackup: false,
     restoreTargetEncrypted: false,
+    profProxyMode: 'direct',
 
     diagLogLevel: 'ALL',
     diagLogSearch: '',
@@ -980,6 +982,39 @@
     selectEl.value = selectedId || '';
   }
 
+  function detectHostOs() {
+    const raw = String(
+      state.diagnostics?.os ||
+      state.monitorsData?.os ||
+      navigator.userAgentData?.platform ||
+      navigator.platform ||
+      navigator.userAgent ||
+      ''
+    ).toLowerCase();
+    if (raw.includes('mac') || raw.includes('darwin')) return 'macos';
+    if (raw.includes('linux') || raw.includes('x11')) return 'linux';
+    if (raw.includes('win')) return 'windows';
+    return 'windows';
+  }
+
+  function hostOsDisplayName(os) {
+    if (os === 'linux') return 'Linux';
+    if (os === 'macos') return 'macOS';
+    return 'Windows';
+  }
+
+  function setProfileProxyMode(mode) {
+    const normalized = mode === 'saved' || mode === 'inline' ? mode : 'direct';
+    state.profProxyMode = normalized;
+    document.querySelectorAll('#prof-proxy-mode-group .segmented-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.proxyMode === normalized);
+    });
+    $('prof-proxy-direct-hint').classList.toggle('hidden', normalized !== 'direct');
+    $('prof-proxy-saved-wrap').classList.toggle('hidden', normalized !== 'saved');
+    $('prof-proxy-inline-wrap').classList.toggle('hidden', normalized !== 'inline');
+    $('prof-proxy-empty-hint').classList.toggle('hidden', normalized !== 'saved' || state.proxies.length > 0);
+  }
+
   function updateCoreVersionSuggestions(engine) {
     const datalist = $('core-version-suggestions');
     if (!datalist) return;
@@ -990,11 +1025,13 @@
 
   function openProfileModal(profile = null) {
     const isEdit = Boolean(profile);
+    const hostOs = detectHostOs();
     $('prof-form-error').classList.add('hidden');
     $('modal-profile-title').textContent = isEdit ? `Chỉnh sửa: ${profile.name}` : 'Tạo Profile mới';
     $('prof-id').value = isEdit ? profile.id : '';
     $('prof-name').value = isEdit ? profile.name : '';
-    $('prof-os').value = isEdit ? profile.os_target : 'windows';
+    $('prof-os').value = isEdit ? profile.os_target : hostOs;
+    $('prof-os-host-hint').textContent = isEdit ? '' : `(Mặc định theo máy: ${hostOsDisplayName(hostOs)})`;
     $('prof-group').value = isEdit ? profile.group_name : '';
     $('prof-tags').value = isEdit ? (profile.tags || []).join(', ') : '';
     $('prof-notes').value = isEdit ? profile.notes : '';
@@ -1008,6 +1045,9 @@
     });
 
     populateProxySelect($('prof-proxy'), isEdit ? profile.proxy_id : '');
+    $('prof-proxy-saved-count').textContent = String(state.proxies.length);
+    $('prof-proxy-inline').value = '';
+    setProfileProxyMode(isEdit && profile.proxy_id ? 'saved' : 'direct');
     updateCoreVersionSuggestions(engineVal);
 
     const policy = isEdit ? profile.core_policy : 'auto';
@@ -1015,12 +1055,16 @@
     $('prof-core-version').value = isEdit ? (profile.pinned_core_version || '') : '';
     $('prof-core-version').classList.toggle('hidden', policy !== 'pin');
 
+    // Keep Fingerprint Preview JSON collapsed by default so modal stays compact
+    const fpDetails = $('prof-fp-details');
+    if (fpDetails) fpDetails.open = false;
+
     if (isEdit && profile.fingerprint) {
       $('prof-fp-json').value = JSON.stringify(profile.fingerprint, null, 2);
-      $('prof-fp-hint').textContent = 'Nhấn "Ngẫu nhiên Fingerprint" để gọi Rust generator sinh bộ vân tay mới ngay lập tức.';
+      $('prof-fp-hint').textContent = 'Nhấn "Random Fingerprint" để gọi Rust generator sinh bộ vân tay mới ngay lập tức.';
     } else if (isEdit && profile.fingerprint_json) {
       $('prof-fp-json').value = profile.fingerprint_json;
-      $('prof-fp-hint').textContent = 'Nhấn "Ngẫu nhiên Fingerprint" để tạo bộ vân tay mới.';
+      $('prof-fp-hint').textContent = 'Nhấn "Random Fingerprint" để tạo bộ vân tay mới.';
     } else {
       $('prof-fp-json').value = JSON.stringify({
         note: 'Rust Fingerprint Generator sẽ tự động sinh thông số chuẩn khi lưu profile.',
@@ -1097,7 +1141,17 @@
     const os_target = $('prof-os').value;
     const group_name = $('prof-group').value.trim();
     const tags = $('prof-tags').value.split(',').map((s) => s.trim()).filter(Boolean);
-    const proxy_id = $('prof-proxy').value || null;
+    const proxyMode = state.profProxyMode;
+    let proxy_id = null;
+    const inlineProxyLine = $('prof-proxy-inline').value.trim();
+    if (proxyMode === 'saved') {
+      proxy_id = $('prof-proxy').value || null;
+    } else if (proxyMode === 'inline' && !inlineProxyLine) {
+      errBox.textContent = 'Vui lòng nhập chuỗi proxy (VD: host:port:user:pass hoặc socks5://user:pass@host:port) hoặc chuyển sang chế độ Direct.';
+      errBox.classList.remove('hidden');
+      $('prof-proxy-inline').focus();
+      return;
+    }
     const core_policy = $('prof-core-policy').value;
     const pinned_core_version = core_policy === 'pin' ? ($('prof-core-version').value.trim() || null) : null;
     const notes = $('prof-notes').value.trim();
@@ -1109,42 +1163,62 @@
       return;
     }
 
-    const payload = id
-      ? {
-          name,
-          os_target,
-          group_name,
-          tags,
-          proxy_id,
-          core_policy,
-          pinned_core_version,
-          notes,
-        }
-      : {
-          name,
-          engine,
-          os_target,
-          group_name,
-          tags,
-          proxy_id,
-          core_policy,
-          pinned_core_version,
-          notes,
-        };
-
-    if (state.pendingProfileFingerprint && isPendingFingerprintCompatible(state.pendingProfileFingerprint, engine, os_target)) {
-      payload.fingerprint = state.pendingProfileFingerprint;
-    } else {
-      state.pendingProfileFingerprint = null;
-    }
-
     const saveBtn = $('btn-save-profile');
     const launchBtn = $('btn-save-and-launch-profile');
     state.savingProfile = true;
     saveBtn.disabled = true;
     launchBtn.disabled = true;
 
+    let createdInlineProxy = false;
     try {
+      if (proxyMode === 'inline') {
+        const proxyRes = await apiFetch('/api/proxies', {
+          method: 'POST',
+          body: { raw_lines: inlineProxyLine },
+        });
+        const createdList = Array.isArray(proxyRes?.proxies)
+          ? proxyRes.proxies
+          : (Array.isArray(proxyRes) ? proxyRes : []);
+        const firstCreated = createdList[0];
+        if (!firstCreated || !firstCreated.id) {
+          const errDetail = Array.isArray(proxyRes?.errors) && proxyRes.errors.length > 0
+            ? proxyRes.errors[0]
+            : 'Chuỗi proxy không hợp lệ.';
+          throw new Error(`Không thể thêm proxy mới: ${errDetail}`);
+        }
+        proxy_id = firstCreated.id;
+        createdInlineProxy = true;
+      }
+
+      const payload = id
+        ? {
+            name,
+            os_target,
+            group_name,
+            tags,
+            proxy_id,
+            core_policy,
+            pinned_core_version,
+            notes,
+          }
+        : {
+            name,
+            engine,
+            os_target,
+            group_name,
+            tags,
+            proxy_id,
+            core_policy,
+            pinned_core_version,
+            notes,
+          };
+
+      if (state.pendingProfileFingerprint && isPendingFingerprintCompatible(state.pendingProfileFingerprint, engine, os_target)) {
+        payload.fingerprint = state.pendingProfileFingerprint;
+      } else {
+        state.pendingProfileFingerprint = null;
+      }
+
       const saved = id
         ? await apiFetch(`/api/profiles/${encodeURIComponent(id)}`, { method: 'PUT', body: payload })
         : await apiFetch('/api/profiles', { method: 'POST', body: payload });
@@ -1155,12 +1229,23 @@
 
       closeModal('modal-profile', true);
       showToast(id ? `Đã cập nhật profile "${name}"` : `Đã tạo profile "${name}"`, 'success');
-      await loadProfiles();
+      if (createdInlineProxy) {
+        await Promise.allSettled([loadProfiles(), loadProxies(true)]);
+      } else {
+        await loadProfiles();
+      }
 
       if (launchAfter && savedId) {
         await launchProfile(savedId, enableDebug);
       }
     } catch (err) {
+      if (createdInlineProxy) {
+        // Proxy was saved to library even if profile save failed — refresh & switch to saved mode to avoid duplicate creation on retry
+        await loadProxies(true);
+        populateProxySelect($('prof-proxy'), proxy_id);
+        $('prof-proxy-saved-count').textContent = String(state.proxies.length);
+        setProfileProxyMode('saved');
+      }
       errBox.textContent = err.message;
       errBox.classList.remove('hidden');
     } finally {
@@ -1176,7 +1261,7 @@
     const os_target = $('prof-os').value;
     const core_policy = $('prof-core-policy').value || 'auto';
     const pinned_core_version = core_policy === 'pin' ? ($('prof-core-version').value.trim() || null) : null;
-    const proxy_id = $('prof-proxy').value || null;
+    const proxy_id = state.profProxyMode === 'saved' ? ($('prof-proxy').value || null) : null;
 
     const btn = $('btn-randomize-fp');
     btn.disabled = true;
@@ -2267,6 +2352,7 @@
 
     $('set-auto-update-cores').checked = Boolean(s.auto_update_cores);
     $('set-auto-backup-enabled').checked = Boolean(s.auto_backup_enabled);
+    $('set-auto-sync-geoip-launch').checked = Boolean(s.auto_sync_geoip_on_launch);
     $('set-auto-backup-keep').value = Number(s.auto_backup_keep ?? 5);
     $('set-grid-cols').value = Number(s.default_grid_cols ?? 0);
     $('set-grid-rows').value = Number(s.default_grid_rows ?? 0);
@@ -2309,6 +2395,7 @@
         ...state.settings,
         auto_update_cores: $('set-auto-update-cores').checked,
         auto_backup_enabled: $('set-auto-backup-enabled').checked,
+        auto_sync_geoip_on_launch: Boolean($('set-auto-sync-geoip-launch').checked),
         auto_backup_keep: Math.max(1, parseNonNegInt($('set-auto-backup-keep').value, 5)),
         default_grid_cols: parseNonNegInt($('set-grid-cols').value, 0),
         default_grid_rows: parseNonNegInt($('set-grid-rows').value, 0),
@@ -2726,9 +2813,28 @@
       saveProfileForm(false);
     });
     $('btn-save-and-launch-profile').addEventListener('click', () => saveProfileForm(true));
-    $('btn-randomize-fp').addEventListener('click', randomizeProfileFingerprint);
+    $('btn-randomize-fp').addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      randomizeProfileFingerprint();
+    });
     $('prof-os').addEventListener('change', invalidatePendingFingerprint);
     $('prof-proxy').addEventListener('change', invalidatePendingFingerprint);
+    $('prof-proxy-inline').addEventListener('input', invalidatePendingFingerprint);
+    $('prof-proxy-mode-group').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-proxy-mode]');
+      if (!btn) return;
+      setProfileProxyMode(btn.dataset.proxyMode);
+      if (btn.dataset.proxyMode === 'inline') {
+        window.setTimeout(() => $('prof-proxy-inline').focus(), 20);
+      }
+      invalidatePendingFingerprint();
+    });
+    $('btn-switch-inline-proxy').addEventListener('click', () => {
+      setProfileProxyMode('inline');
+      window.setTimeout(() => $('prof-proxy-inline').focus(), 20);
+      invalidatePendingFingerprint();
+    });
     $('prof-core-policy').addEventListener('change', (e) => {
       $('prof-core-version').classList.toggle('hidden', e.target.value !== 'pin');
       invalidatePendingFingerprint();
@@ -3021,6 +3127,7 @@
       loadSyncStatus(true),
       loadSettings(true),
       loadMonitors(true),
+      loadDiagnostics(true),
     ]);
   }
 

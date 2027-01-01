@@ -52,21 +52,19 @@ impl Default for BackupViewState {
 
 impl CamoufoxApp {
     pub fn render_backup_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let wide = ui.available_width() >= 960.0;
         egui::ScrollArea::vertical()
             .id_salt("backup_view_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if wide {
-                    ui.columns(2, |cols| {
-                        self.render_create_backup_card(ctx, &mut cols[0]);
-                        self.render_existing_backups_card(ctx, &mut cols[1]);
-                    });
-                } else {
-                    self.render_create_backup_card(ctx, ui);
-                    ui.add_space(12.0);
-                    self.render_existing_backups_card(ctx, ui);
-                }
+                theme::responsive_two_col_mut(
+                    ui,
+                    16.0,
+                    960.0,
+                    0.44,
+                    self,
+                    |app, ui| app.render_create_backup_card(ctx, ui),
+                    |app, ui| app.render_existing_backups_card(ctx, ui),
+                );
             });
 
         self.render_restore_modal(ctx);
@@ -77,24 +75,21 @@ impl CamoufoxApp {
         let profiles_snapshot = self.profiles.clone();
 
         theme::card(ui, |ui| {
-            ui.label(theme::bold_text(
-                "Tạo bản sao lưu (Create Backup)",
-                15.0,
-                TEXT_PRIMARY,
-            ));
+            ui.label(theme::bold_text("Tạo bản sao lưu", 15.0, TEXT_PRIMARY));
             ui.label(theme::muted_text(
-                "SQLite VACUUM INTO an toàn, lọc Cache nhẹ 70–90%, mã hóa AES-256-GCM + Argon2id.",
+                "Đóng gói dữ liệu an toàn, hỗ trợ lọc cache nhẹ và mã hóa mật khẩu.",
                 12.0,
             ));
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
             // Backup Mode
-            ui.label(theme::bold_text("Chế độ sao lưu", 12.5, TEXT_PRIMARY));
-            ui.horizontal(|ui| {
+            ui.label(theme::bold_text("Phạm vi sao lưu", 12.5, TEXT_PRIMARY));
+            ui.add_space(4.0);
+            theme::segmented_track(ui, |ui| {
                 if theme::segmented_button(
                     ui,
-                    "Full Backup (Toàn bộ)",
+                    "Toàn bộ dữ liệu",
                     self.backup_ui.mode == BackupMode::Full,
                 )
                 .clicked()
@@ -103,7 +98,7 @@ impl CamoufoxApp {
                 }
                 if theme::segmented_button(
                     ui,
-                    "Profiles đã chọn",
+                    "Chọn từng hồ sơ",
                     self.backup_ui.mode == BackupMode::Selected,
                 )
                 .clicked()
@@ -113,11 +108,11 @@ impl CamoufoxApp {
             });
 
             if self.backup_ui.mode == BackupMode::Selected {
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.label(theme::bold_text(
                         format!(
-                            "Chọn Profile cần sao lưu ({}/{})",
+                            "Chọn hồ sơ ({}/{})",
                             self.backup_ui.selected_profile_ids.len(),
                             profiles_snapshot.len()
                         ),
@@ -137,9 +132,11 @@ impl CamoufoxApp {
                         }
                     });
                 });
-                theme::subpanel_frame().show(ui, |ui| {
+                ui.add_space(4.0);
+                theme::inset_row_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     if profiles_snapshot.is_empty() {
-                        ui.label(theme::muted_text("Chưa có profile nào.", 12.0));
+                        ui.label(theme::muted_text("Chưa có hồ sơ nào.", 12.0));
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("backup_profile_picker_scroll")
@@ -173,24 +170,26 @@ impl CamoufoxApp {
                 });
             }
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
             ui.checkbox(
                 &mut self.backup_ui.exclude_cache,
-                "Bỏ qua Cache (nhẹ hơn 70–90% — lọc Cache/, Code Cache/, cache2/)",
+                "Bỏ Cache cho nhẹ (giảm 70–90% dung lượng)",
             );
+            ui.add_space(4.0);
             ui.checkbox(
                 &mut self.backup_ui.cross_os_cookies,
-                "Xuất Cross-OS Cookies (Linux <-> Windows — đính kèm cookies/<profile_id>.json)",
+                "Kèm Cookie chuyển máy (Linux / Windows)",
             );
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
             ui.label(theme::bold_text(
-                "Mật khẩu mã hóa AES-256 (Tùy chọn — tạo file .cfbak)",
+                "Mật khẩu bảo vệ (tùy chọn)",
                 12.5,
                 TEXT_PRIMARY,
             ));
+            ui.add_space(4.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.backup_ui.password)
                     .password(true)
@@ -198,28 +197,29 @@ impl CamoufoxApp {
                     .hint_text("Để trống nếu không mã hóa (.zip thường)..."),
             );
 
-            ui.add_space(8.0);
-            ui.label(theme::bold_text("Ghi chú (Tùy chọn)", 12.5, TEXT_PRIMARY));
+            ui.add_space(10.0);
+            ui.label(theme::bold_text("Ghi chú (tùy chọn)", 12.5, TEXT_PRIMARY));
+            ui.add_space(4.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.backup_ui.notes)
                     .desired_width(f32::INFINITY)
-                    .hint_text("VD: Trước khi nâng cấp core..."),
+                    .hint_text("VD: Trước khi nâng cấp trình duyệt..."),
             );
 
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             let creating = self.creating_backup;
             ui.add_enabled_ui(!creating, |ui| {
                 let lbl = if creating {
-                    "Đang đóng gói Backup..."
+                    "Đang đóng gói bản sao lưu..."
                 } else {
-                    "Tạo Backup"
+                    "Tạo bản sao lưu"
                 };
                 if ui
                     .add_sized(
-                        Vec2::new(ui.available_width(), 34.0),
+                        Vec2::new(ui.available_width(), 36.0),
                         egui::Button::new(theme::bold_text(lbl, 13.0, egui::Color32::WHITE))
                             .fill(ACCENT_INDIGO)
-                            .corner_radius(CornerRadius::same(7)),
+                            .corner_radius(CornerRadius::same(8)),
                     )
                     .clicked()
                 {
@@ -234,7 +234,7 @@ impl CamoufoxApp {
                     if self.backup_ui.mode == BackupMode::Selected && selected_ids.is_empty() {
                         self.push_toast(
                             theme::ToastKind::Warning,
-                            "Vui lòng chọn ít nhất 1 profile khi sao lưu ở chế độ Profiles đã chọn.",
+                            "Vui lòng chọn ít nhất 1 hồ sơ khi sao lưu theo chế độ Chọn từng hồ sơ.",
                         );
                     } else {
                         let pw = self.backup_ui.password.trim().to_string();
@@ -264,7 +264,7 @@ impl CamoufoxApp {
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(theme::bold_text(
-                    format!("Bản sao lưu hiện có ({})", backups_snapshot.len()),
+                    format!("Lịch sử sao lưu ({})", backups_snapshot.len()),
                     15.0,
                     TEXT_PRIMARY,
                 ));
@@ -275,31 +275,31 @@ impl CamoufoxApp {
                 });
             });
             ui.label(theme::muted_text(
-                "Lưu tại data/backups/ — chọn bản sao lưu để Khôi phục hoặc Xóa.",
+                "Tệp lưu tại data/backups/ — chọn bản sao lưu để Khôi phục hoặc Xóa.",
                 12.0,
             ));
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
             if backups_snapshot.is_empty() {
-                ui.add_space(24.0);
+                ui.add_space(28.0);
                 ui.vertical_centered(|ui| {
                     ui.label(theme::muted_text(
                         "Chưa có bản sao lưu nào trong data/backups/.",
                         13.0,
                     ));
                 });
-                ui.add_space(24.0);
+                ui.add_space(28.0);
                 return;
             }
 
             egui::ScrollArea::vertical()
                 .id_salt("backups_list_scroll")
-                .max_height(480.0)
+                .max_height(500.0)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     for item in &backups_snapshot {
-                        theme::subpanel_frame().show(ui, |ui| {
+                        theme::inset_row_frame().show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.vertical(|ui| {
                                 ui.add(
@@ -312,18 +312,18 @@ impl CamoufoxApp {
                                 )
                                 .on_hover_text(&item.filename);
 
-                                ui.add_space(4.0);
+                                ui.add_space(5.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                     let mode_lbl = match item.mode {
-                                        BackupMode::Full => "Full",
-                                        BackupMode::Selected => "Selected",
+                                        BackupMode::Full => "Toàn bộ",
+                                        BackupMode::Selected => "Từng hồ sơ",
                                     };
                                     theme::pill_badge(ui, mode_lbl, TEXT_PRIMARY, BG_SLATE_SOFT);
                                     if item.encrypted {
                                         theme::pill_badge(
                                             ui,
-                                            "Encrypted .cfbak",
+                                            "Mã hóa .cfbak",
                                             ACCENT_INDIGO,
                                             BG_INDIGO_SOFT,
                                         );
@@ -331,7 +331,7 @@ impl CamoufoxApp {
                                     if item.cross_os_cookies {
                                         theme::pill_badge(
                                             ui,
-                                            "Cross-OS",
+                                            "Chuyển máy",
                                             ACCENT_CYAN,
                                             BG_CYAN_SOFT,
                                         );
@@ -339,16 +339,16 @@ impl CamoufoxApp {
                                     if item.exclude_cache {
                                         theme::pill_badge(
                                             ui,
-                                            "No Cache",
+                                            "Không Cache",
                                             ACCENT_EMERALD,
                                             BG_EMERALD_SOFT,
                                         );
                                     }
                                 });
 
-                                ui.add_space(4.0);
+                                ui.add_space(5.0);
                                 let meta = format!(
-                                    "{} · {} profiles · {}",
+                                    "{} · {} hồ sơ · {}",
                                     theme::format_bytes(item.size_bytes),
                                     item.profile_count,
                                     theme::format_short_datetime(&item.created_at)
@@ -358,7 +358,7 @@ impl CamoufoxApp {
                                     ui.label(theme::muted_text(&item.notes, 11.5));
                                 }
 
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                                     if theme::compact_button(
@@ -404,7 +404,7 @@ impl CamoufoxApp {
 
         let max_modal_h = (ctx.screen_rect().height() - 120.0).max(260.0);
 
-        egui::Window::new("Khôi phục bản sao lưu (Restore)")
+        egui::Window::new("Khôi phục bản sao lưu")
             .id(egui::Id::new("backup_restore_modal"))
             .collapsible(false)
             .resizable(false)
@@ -418,91 +418,91 @@ impl CamoufoxApp {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 10.0;
 
-                ui.horizontal(|ui| {
-                    ui.label(theme::muted_text("Tệp sao lưu:", 12.0));
-                    ui.label(theme::mono_text(&modal.filename, 12.5, ACCENT_CYAN));
-                });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted_text("Tệp sao lưu:", 12.0));
+                            ui.label(theme::mono_text(&modal.filename, 12.5, ACCENT_CYAN));
+                        });
 
-                ui.label(theme::bold_text("Chế độ khôi phục", 12.5, TEXT_PRIMARY));
-                ui.vertical(|ui| {
-                    ui.radio_value(
-                        &mut modal.mode,
-                        RestoreMode::Merge,
-                        "Merge — Gộp giữ profile cũ, chỉ thêm/cập nhật từ bản backup",
-                    );
-                    ui.radio_value(
-                        &mut modal.mode,
-                        RestoreMode::Full,
-                        "Full — Khôi phục toàn bộ DB & profiles (ghi đè dữ liệu hiện tại)",
-                    );
-                });
+                        ui.label(theme::bold_text("Chế độ khôi phục", 12.5, TEXT_PRIMARY));
+                        ui.vertical(|ui| {
+                            ui.radio_value(
+                                &mut modal.mode,
+                                RestoreMode::Merge,
+                                "Gộp dữ liệu — Giữ hồ sơ cũ, chỉ thêm/cập nhật từ bản sao lưu",
+                            );
+                            ui.radio_value(
+                                &mut modal.mode,
+                                RestoreMode::Full,
+                                "Khôi phục toàn bộ — Ghi đè dữ liệu hiện tại",
+                            );
+                        });
 
-                if modal.encrypted {
-                    ui.vertical(|ui| {
-                        ui.label(theme::bold_text(
-                            "Mật khẩu giải mã AES-256 (.cfbak) *",
-                            12.5,
-                            TEXT_PRIMARY,
-                        ));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut modal.password)
-                                .password(true)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("Nhập mật khẩu đã dùng khi tạo backup..."),
+                        if modal.encrypted {
+                            ui.vertical(|ui| {
+                                ui.label(theme::bold_text(
+                                    "Mật khẩu giải mã (.cfbak) *",
+                                    12.5,
+                                    TEXT_PRIMARY,
+                                ));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut modal.password)
+                                        .password(true)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Nhập mật khẩu đã dùng khi tạo bản sao lưu..."),
+                                );
+                            });
+                        }
+
+                        theme::alert_banner(
+                            ui,
+                            "Lưu ý: Hãy đảm bảo mọi cửa sổ trình duyệt đang mở đã được đóng trước khi khôi phục.",
+                            ACCENT_AMBER,
+                            BG_AMBER_SOFT,
+                            ACCENT_AMBER,
                         );
-                    });
-                }
 
-                theme::alert_banner(
-                    ui,
-                    "Lưu ý: Hãy đảm bảo mọi cửa sổ trình duyệt đang chạy đã được đóng trước khi khôi phục.",
-                    ACCENT_AMBER,
-                    BG_AMBER_SOFT,
-                    ACCENT_AMBER,
-                );
+                        ui.checkbox(&mut modal.confirmed, "Tôi hiểu và xác nhận khôi phục");
 
-                ui.checkbox(&mut modal.confirmed, "Tôi hiểu và xác nhận khôi phục");
+                        if let Some(err) = &modal.error {
+                            theme::alert_banner(ui, err, ACCENT_ROSE, BG_ROSE_SOFT, ACCENT_ROSE);
+                        }
 
-                if let Some(err) = &modal.error {
-                    theme::alert_banner(ui, err, ACCENT_ROSE, BG_ROSE_SOFT, ACCENT_ROSE);
-                }
+                        theme::section_divider(ui);
 
-                theme::section_divider(ui);
-
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can_submit = modal.confirmed && !restoring;
-                        ui.add_enabled_ui(can_submit, |ui| {
-                            let lbl = if restoring {
-                                "Đang khôi phục..."
-                            } else {
-                                "Xác nhận Restore"
-                            };
-                            if theme::danger_button(ui, lbl).clicked() {
-                                if modal.encrypted && modal.password.trim().is_empty() {
-                                    modal.error = Some(
-                                        "Bản backup được mã hóa — vui lòng nhập mật khẩu."
-                                            .to_string(),
-                                    );
-                                } else {
-                                    modal.error = None;
-                                    let pw = modal.password.trim().to_string();
-                                    submit_req = Some(RestoreBackupReq {
-                                        filename: modal.filename.clone(),
-                                        mode: modal.mode,
-                                        password: (!pw.is_empty()).then_some(pw),
-                                        confirm: true,
-                                    });
-                                }
-                            }
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let can_submit = modal.confirmed && !restoring;
+                                ui.add_enabled_ui(can_submit, |ui| {
+                                    let lbl = if restoring {
+                                        "Đang khôi phục..."
+                                    } else {
+                                        "Xác nhận khôi phục"
+                                    };
+                                    if theme::danger_button(ui, lbl).clicked() {
+                                        if modal.encrypted && modal.password.trim().is_empty() {
+                                            modal.error = Some(
+                                                "Bản sao lưu được mã hóa — vui lòng nhập mật khẩu."
+                                                    .to_string(),
+                                            );
+                                        } else {
+                                            modal.error = None;
+                                            let pw = modal.password.trim().to_string();
+                                            submit_req = Some(RestoreBackupReq {
+                                                filename: modal.filename.clone(),
+                                                mode: modal.mode,
+                                                password: (!pw.is_empty()).then_some(pw),
+                                                confirm: true,
+                                            });
+                                        }
+                                    }
+                                });
+                                ui.add_enabled_ui(!restoring, |ui| {
+                                    if theme::ghost_button(ui, "Hủy").clicked() {
+                                        close_clicked = true;
+                                    }
+                                });
+                            });
                         });
-                        ui.add_enabled_ui(!restoring, |ui| {
-                            if theme::ghost_button(ui, "Hủy").clicked() {
-                                close_clicked = true;
-                            }
-                        });
-                    });
-                });
                     });
             });
 
